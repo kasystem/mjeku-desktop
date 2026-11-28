@@ -8,6 +8,7 @@
 
 use crate::db::Db;
 use serde_json::Value;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const KEY_URL: &str = "pos_cloud_url";
@@ -19,6 +20,8 @@ const KEY_ACCESS: &str = "pos_cloud_access_token";
 const KEY_REFRESH: &str = "pos_cloud_refresh_token";
 const KEY_EXPIRES: &str = "pos_cloud_token_expires_at";
 const KEY_LAST_PROVISION: &str = "pos_cloud_last_provision_at";
+const KEY_LAST_PROVISION_ERROR: &str = "pos_cloud_last_provision_error";
+static PROVISIONED_THIS_RUN: AtomicBool = AtomicBool::new(false);
 /// Set once when sync first runs against the POS project (full pull from the start).
 pub const KEY_SWITCHED: &str = "pos_cloud_switched_at";
 
@@ -49,22 +52,26 @@ fn official(url: &str) -> bool {
     url.trim_end_matches('/') == format!("https://{OFFICIAL_HOST}")
 }
 
-/// Asks PROGRAMERI POS for this PC's identity (at most every 6 hours). Only when Mjeku was
-/// launched by POS; never fails the caller (offline/older POS simply keeps the old project).
+/// Asks PROGRAMERI POS for this PC's identity. Only when Mjeku was launched by POS (SEF bridge, or since
+/// 0.6.5 also the P KONTO host channel); never fails the caller (offline/older POS keeps the stored identity).
+/// 0.6.5 (2026-11-28): on the first sync of every run the 6-hour interval is ignored, so a stale or rotated
+/// identity is refreshed at every launch; an auth failure (`force_reprovision`) asks again on the next tick.
 pub async fn provision_if_due(db: &Db) {
-    if !crate::sef_bridge::launched_from_programeri() {
+    let Some(session) = crate::sef_bridge::host_update_session() else {
         return;
-    }
+    };
     let clinic_id = get(db, "clinic_id");
     if clinic_id.trim().is_empty() {
         return;
     }
     let last: i64 = get(db, KEY_LAST_PROVISION).parse().unwrap_or(0);
-    if now_secs() - last < PROVISION_INTERVAL_SECS && !get(db, KEY_PASSWORD).is_empty() {
+    let fresh_run = !PROVISIONED_THIS_RUN.load(Ordering::Relaxed);
+    if !fresh_run && now_secs() - last < PROVISION_INTERVAL_SECS && !get(db, KEY_PASSWORD).is_empty() {
         return;
     }
     let label = std::env::var("COMPUTERNAME").unwrap_or_default();
-    let result = crate::sef_bridge::call(
+    let result = crate::sef_bridge::call_with_session(
+        &session,
         "cloud.provision",
         serde_json::json!({
             "clinicId": clinic_id,
@@ -74,10 +81,44 @@ pub async fn provision_if_due(db: &Db) {
         Duration::from_secs(60),
     )
     .await;
-    let Ok(v) = result else {
-        return;
-    };
-    let _ = store_provision(db, &clinic_id, &v);
+    PROVISIONED_THIS_RUN.store(true, Ordering::Relaxed);
+    match result {
+        Ok(v) => match store_provision(db, &clinic_id, &v) {
+            Ok(()) => { let _ = db.setting_set(KEY_LAST_PROVISION_ERROR, ""); }
+            Err(e) => { let _ = db.setting_set(KEY_LAST_PROVISION_ERROR, &format!("{e}")); }
+        },
+        Err(e) => { let _ = db.setting_set(KEY_LAST_PROVISION_ERROR, &format!("cloud.provision: {} {}", e.code, e.message)); }
+    }
+}
+
+/// The last provisioning error (empty when the last attempt succeeded) — reported to POS with the sync status.
+pub fn last_provision_error(db: &Db) -> String {
+    get(db, KEY_LAST_PROVISION_ERROR)
+}
+
+/// Auth with the stored identity failed: ask POS for a fresh one on the next sync tick.
+pub fn force_reprovision(db: &Db) {
+    PROVISIONED_THIS_RUN.store(false, Ordering::Relaxed);
+    let _ = db.setting_set(KEY_LAST_PROVISION, "0");
+}
+
+/// 0.6.5: Mjeku ships inside PROGRAMERI POS / P KONTO and is updated only with it.
+pub fn host_manages_updates() -> bool {
+    std::env::var("PROGRAMERI_HOST_MANAGES_MJEKU_UPDATES").as_deref() == Ok("1")
+        && crate::sef_bridge::host_update_session().is_some()
+}
+
+/// "SEF" / "PEF" when launched by PROGRAMERI POS / P KONTO (diagnostics only — never authorizes anything).
+pub fn host_edition() -> String {
+    match std::env::var("PROGRAMERI_HOST_EDITION").as_deref() {
+        Ok("SEF") => "SEF".to_string(),
+        Ok("PEF") => "PEF".to_string(),
+        _ => String::new(),
+    }
+}
+
+pub fn host_version() -> String {
+    std::env::var("PROGRAMERI_HOST_VERSION").unwrap_or_default().chars().take(40).collect()
 }
 
 const PROVISION_FN: &str = "/functions/v1/mjeku-device-provision";

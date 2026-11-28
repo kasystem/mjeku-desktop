@@ -6784,7 +6784,7 @@ pub fn run() {
             // When PROGRAMERI POS launched Mjeku, POS owns the version (it ships Mjeku inside its own
             // signed update), so Mjeku must not replace itself underneath the fiscal bridge.
             #[cfg(desktop)]
-            if !tauri::is_dev() && !crate::sef_bridge::launched_from_programeri() {
+            if !tauri::is_dev() && !crate::sef_bridge::launched_from_programeri() && !crate::pos_cloud::host_manages_updates() {
                 let handle_upd = handle.clone();
                 crate::rt_spawn(async move {
                     // Wait 30 s so the app is fully ready before hitting the network.

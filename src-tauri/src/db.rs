@@ -4033,6 +4033,57 @@ impl Db {
         Ok(out)
     }
 
+    /// 0.6.5 (2026-11-28, "përditësim i plotë te klinika si më parë, me llogarinë e re"): for every row, the latest
+    /// queued state is set back to 'pending' when it still equals the local row (same updated_at) — rows synced
+    /// to another project or missing from the cloud are sent again. Rows changed later by a remote pull are left
+    /// alone (the cloud already has them). The pull that follows drops pending rows where the cloud is newer.
+    pub fn sync_queue_requeue_current_rows(&self) -> anyhow::Result<usize> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT q.id, q.table_name, q.row_id, q.payload FROM sync_queue q
+             WHERE q.status = 'sent' AND q.created_at = (
+               SELECT MAX(q2.created_at) FROM sync_queue q2 WHERE q2.table_name = q.table_name AND q2.row_id = q.row_id)",
+        )?;
+        let rows: Vec<(String, String, String, String)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+            .filter_map(Result::ok)
+            .collect();
+        drop(stmt);
+        let mut requeued = 0usize;
+        for (id, table, row_id, payload) in rows {
+            let key_col = if table == "doctor_accounts" { "doctor_id" } else { "id" };
+            let local_sql = match table.as_str() {
+                "doctors" | "doctor_accounts" | "services" | "appointments" | "clients" | "sales" | "payments"
+                | "visits" | "visit_items" | "cash_ledger" | "offers" | "offer_items" | "prescriptions"
+                | "stock_items" | "stock_movements" | "stock_suppliers" | "fiscal_jobs" => {
+                    format!("SELECT updated_at FROM {table} WHERE {key_col}=?1")
+                }
+                _ => continue,
+            };
+            let local: Option<String> = conn
+                .query_row(&local_sql, params![row_id], |r| r.get::<_, Option<String>>(0))
+                .optional()
+                .unwrap_or(None)
+                .flatten();
+            let queued = serde_json::from_str::<serde_json::Value>(&payload)
+                .ok()
+                .and_then(|v| v.get("updated_at").and_then(|x| x.as_str()).map(str::to_string));
+            let same = match (&local, &queued) {
+                (Some(l), Some(q)) => l == q,
+                _ => false,
+            };
+            if !same {
+                continue;
+            }
+            conn.execute(
+                "UPDATE sync_queue SET status='pending', last_error=NULL WHERE id=?1",
+                params![id],
+            )?;
+            requeued += 1;
+        }
+        Ok(requeued)
+    }
+
     pub fn sync_queue_mark_sent(&self, id: &str) -> anyhow::Result<()> {
         let conn = self.conn()?;
         conn.execute(

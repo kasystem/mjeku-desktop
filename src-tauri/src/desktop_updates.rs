@@ -84,6 +84,25 @@ pub async fn check_now(
     setting_api: Option<&str>,
 ) -> anyhow::Result<DesktopUpdateInfo> {
     let current_version = app.package_info().version.to_string();
+    // 0.6.5: inside PROGRAMERI POS / P KONTO, Mjeku is updated only with the POS package.
+    if crate::pos_cloud::host_manages_updates() {
+        return Ok(DesktopUpdateInfo {
+            update_available: false,
+            current_version: current_version.clone(),
+            latest_version: Some(norm_ver(&current_version)),
+            published_at: None,
+            download_url: None,
+            notes: Some(format!(
+                "Mjeku përditësohet bashkë me PROGRAMERI POS ({} {}).",
+                crate::pos_cloud::host_edition(),
+                crate::pos_cloud::host_version()
+            )),
+            forced: false,
+            force_deadline_at: None,
+            last_manual_check_at: None,
+            checked_at: None,
+        });
+    }
     let api = pick_api(setting_api);
 
     let client = reqwest::Client::builder()

@@ -18,6 +18,8 @@ use crate::util::{is_network_error, now_iso, parse_rfc3339_to_utc};
 const KEY_SUPABASE_URL: &str = "supabase_url";
 const KEY_SUPABASE_ANON_KEY: &str = "supabase_anon_key";
 const KEY_SUPABASE_API_KEY: &str = "supabase_api_key";
+/// 0.6.5: set once the full resync with the PROGRAMERI POS project completed.
+const KEY_FULL_RESYNC: &str = "pos_cloud_full_resync_v1_at";
 const KEY_ERROR_LOG_PATH: &str = "error_log_path";
 
 fn append_sync_error(db: &Db, source: &str, message: &str) {
@@ -60,6 +62,8 @@ pub struct SyncEngine {
     status: tokio::sync::RwLock<SyncPublicStatus>,
     /// Device JWT when syncing with the PROGRAMERI POS project (schema `mjeku`); None = old project.
     pos_bearer: std::sync::RwLock<Option<String>>,
+    /// 0.6.5: last status sent to PROGRAMERI POS (throttles `mjeku.sync_status`).
+    last_report: tokio::sync::Mutex<Option<(String, std::time::Instant)>>,
 }
 
 impl SyncEngine {
@@ -77,6 +81,7 @@ impl SyncEngine {
                 last_sync_error: None,
             }),
             pos_bearer: std::sync::RwLock::new(None),
+            last_report: tokio::sync::Mutex::new(None),
         })
     }
 
@@ -125,6 +130,11 @@ impl SyncEngine {
                 // Migrated clinic: never fall back to the old Mjeku project; retry on the next tick.
                 if crate::pos_cloud::is_migrated(&self.db) {
                     append_sync_error(self.db.as_ref(), "sync_pos_auth", &format!("offline: {e}"));
+                    // 0.6.5: a rejected identity (rotated password, other PC) gets a fresh one from POS next tick.
+                    if !contains_network_error(&e) {
+                        crate::pos_cloud::force_reprovision(&self.db);
+                    }
+                    self.report_to_host("offline", &format!("{e}"), "pos").await;
                     self.set_status("pending", Some("offline".to_string())).await;
                     return Ok(());
                 }
@@ -133,6 +143,7 @@ impl SyncEngine {
         };
         if pos.is_none() && crate::pos_cloud::is_migrated(&self.db) {
             self.set_status("pending", Some("offline".to_string())).await;
+            self.report_to_host("offline", "", "pos").await;
             return Ok(());
         }
         if let Ok(mut g) = self.pos_bearer.write() {
@@ -140,6 +151,17 @@ impl SyncEngine {
         }
         let first_pos_sync = pos.is_some()
             && self.db.setting_get(crate::pos_cloud::KEY_SWITCHED)?.unwrap_or_default().is_empty();
+        // 0.6.5 (2026-11-28): one complete resync with the PROGRAMERI POS project — every local row's latest state is
+        // queued again, then pull (cloud-newer rows win and leave the queue) and push the rest. Repeats until it
+        // succeeds; a marker keeps it to once per PC.
+        let full_resync = pos.is_some()
+            && self.db.setting_get(KEY_FULL_RESYNC)?.unwrap_or_default().is_empty();
+        if full_resync {
+            match self.db.sync_queue_requeue_current_rows() {
+                Ok(n) => append_sync_error(self.db.as_ref(), "full_resync", &format!("requeued {n} rows for the PROGRAMERI POS cloud")),
+                Err(e) => append_sync_error(self.db.as_ref(), "full_resync", &format!("requeue failed: {e}")),
+            }
+        }
 
         let (supabase_url, api_key) = match &pos {
             Some(p) => (Some(p.base.clone()), Some(p.anon_key.clone())),
@@ -164,7 +186,7 @@ impl SyncEngine {
         let api_key = api_key.unwrap();
 
         // First sync with the POS project pulls everything (newer local rows still win).
-        let last_sync_time = if first_pos_sync {
+        let last_sync_time = if first_pos_sync || full_resync {
             "1970-01-01T00:00:00Z".to_string()
         } else {
             self.db
@@ -186,6 +208,7 @@ impl SyncEngine {
             }
             append_sync_error(self.db.as_ref(), "sync_pull", &e.to_string());
             self.set_status("error", Some(e.to_string())).await;
+            self.report_to_host("error", &e.to_string(), if pos.is_some() { "pos" } else { "legacy" }).await;
             return Err(e);
         }
 
@@ -199,6 +222,7 @@ impl SyncEngine {
             }
             append_sync_error(self.db.as_ref(), "sync_push", &e.to_string());
             self.set_status("error", Some(e.to_string())).await;
+            self.report_to_host("error", &e.to_string(), if pos.is_some() { "pos" } else { "legacy" }).await;
             return Err(e);
         }
 
@@ -215,6 +239,9 @@ impl SyncEngine {
         if first_pos_sync {
             self.db.setting_set(crate::pos_cloud::KEY_SWITCHED, &sync_started_at)?;
         }
+        if full_resync && self.db.sync_queue_count_pending()? == 0 {
+            self.db.setting_set(KEY_FULL_RESYNC, &sync_started_at)?;
+        }
 
         let pending = self.db.sync_queue_count_pending()?;
         if pending == 0 {
@@ -222,7 +249,45 @@ impl SyncEngine {
         } else {
             self.set_status("pending", None).await;
         }
+        let target = if pos.is_some() { "pos" } else { "legacy" };
+        self.report_to_host(if pending == 0 { "synced" } else { "pending" }, "", target).await;
         Ok(())
+    }
+
+    /// 0.6.5: tells PROGRAMERI POS / P KONTO how the cloud sync is doing (`mjeku.sync_status`) — at most once a
+    /// minute unless the status changes. POS shows it and reports a long failure to its server. Best effort.
+    async fn report_to_host(&self, status: &str, error: &str, target: &str) {
+        let Some(session) = crate::sef_bridge::host_update_session() else {
+            return;
+        };
+        let mut error = error.to_string();
+        let provision_error = crate::pos_cloud::last_provision_error(&self.db);
+        if !provision_error.is_empty() {
+            error = if error.is_empty() { provision_error } else { format!("{error} · {provision_error}") };
+        }
+        let key = format!("{status}|{target}|{error}");
+        {
+            let mut last = self.last_report.lock().await;
+            let now = std::time::Instant::now();
+            if let Some((k, at)) = last.as_ref() {
+                if *k == key && now.duration_since(*at) < Duration::from_secs(60) {
+                    return;
+                }
+            }
+            *last = Some((key, now));
+        }
+        let pending = self.db.sync_queue_count_pending().unwrap_or(0);
+        let last_sync = self.db.get_last_sync_time().ok().flatten().unwrap_or_default();
+        let _ = crate::sef_bridge::call_with_session(
+            &session,
+            "mjeku.sync_status",
+            serde_json::json!({
+                "status": status, "error": error, "pending": pending, "lastSyncAt": last_sync,
+                "target": target, "appVersion": env!("CARGO_PKG_VERSION"),
+            }),
+            Duration::from_secs(10),
+        )
+        .await;
     }
 
     async fn set_status(&self, status: &str, err: Option<String>) {
