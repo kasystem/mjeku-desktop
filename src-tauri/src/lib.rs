@@ -1270,8 +1270,12 @@ async fn auth_logs_admin_login(
     Ok(false)
 }
 
-const MSG_PASSWORD_CHANGE_REQUIRED: &str =
-    "Fjalëkalimi duhet të ketë të paktën 12 karaktere. Ndrysho fjalëkalimin për të vazhduar.";
+fn msg_password_change_required() -> String {
+    format!(
+        "Fjalëkalimi duhet të ketë të paktën {} karaktere. Ndrysho fjalëkalimin për të vazhduar.",
+        crate::auth::min_password_len()
+    )
+}
 
 #[derive(Debug, Clone, serde::Serialize)]
 struct LoginOutcome {
@@ -1301,7 +1305,7 @@ async fn start_user_session(
             crate::auth::UserRole::LogsAdmin => crate::auth::session_set_logs_admin(&db)?,
         }
         // A PROGRAMERI POS user (password None) is governed by the POS password rules.
-        crate::auth::mark_password_change_if_short(&db, &kind2, password.as_deref().unwrap_or(&"x".repeat(crate::auth::MIN_PASSWORD_LEN)))?;
+        crate::auth::mark_password_change_if_short(&db, &kind2, password.as_deref().unwrap_or(&"x".repeat(crate::auth::min_password_len())))?;
         Ok(())
     })
     .await
@@ -1423,7 +1427,100 @@ async fn auth_login(
     pos_user_login(&state, &code, &password).await
 }
 
-/// The logged-in owner, cashier or doctor changes their own password (min. 12 characters).
+/// 0.6.6 (owner 2026-11-29): login with a card (RFID reader or barcode scanner). The card code is
+/// looked up by its hash: owner / cashier (local) or a doctor (synced). 5 wrong cards → 30 s pause.
+static CARD_FAILS: std::sync::Mutex<(u32, Option<std::time::Instant>)> = std::sync::Mutex::new((0, None));
+
+#[cfg_attr(not(feature = "embedded"), tauri::command)]
+async fn auth_card_login(state: State<'_, AppState>, code: String) -> Result<LoginOutcome, String> {
+    {
+        let g = CARD_FAILS.lock().map_err(err_string)?;
+        if let (n, Some(at)) = *g {
+            if n >= 5 && at.elapsed() < std::time::Duration::from_secs(30) {
+                return Err("Shumë kartela të gabuara. Provo sërish pas 30 sekondash.".to_string());
+            }
+        }
+    }
+    if code.trim().is_empty() || code.len() > 256 {
+        return Ok(LoginOutcome::failed());
+    }
+    let db = state.db.clone();
+    let c = code.clone();
+    let found = tokio::task::spawn_blocking(move || crate::auth::card_lookup(&db, &c))
+        .await
+        .map_err(err_string)?
+        .map_err(err_string)?;
+    let Some(found) = found else {
+        let mut g = CARD_FAILS.lock().map_err(err_string)?;
+        let n = if matches!(g.1, Some(at) if at.elapsed() < std::time::Duration::from_secs(300)) { g.0 + 1 } else { 1 };
+        *g = (n, Some(std::time::Instant::now()));
+        append_error_log(state.inner(), "auth_card_login", "card not registered");
+        return Ok(LoginOutcome::failed());
+    };
+    *CARD_FAILS.lock().map_err(err_string)? = (0, None);
+    // A new login always replaces the previous one (same as auth_login).
+    state.pos_accountant_mode.store(false, Ordering::Release);
+    state.pos_itadmin_settings_mode.store(false, Ordering::Release);
+    clear_pos_itadmin_claim().await;
+    {
+        let db = state.db.clone();
+        tokio::task::spawn_blocking(move || crate::auth::session_clear(&db))
+            .await
+            .map_err(err_string)?
+            .map_err(err_string)?;
+        state.auth.set_session(SessionKind::None).await;
+        state.auth.admin_lock().await;
+    }
+    match found {
+        crate::auth::CardMatch::Owner => start_user_session(&state, crate::auth::UserRole::Owner, None).await,
+        crate::auth::CardMatch::Cashier => start_user_session(&state, crate::auth::UserRole::Cashier, None).await,
+        crate::auth::CardMatch::Doctor(did) => {
+            let db = state.db.clone();
+            let session = tokio::task::spawn_blocking(move || -> anyhow::Result<SessionKind> {
+                let session = crate::auth::session_set_doctor(&db, &did)?;
+                // A card carries no password: no forced password change for this session.
+                crate::auth::mark_password_change_if_short(&db, &session, &"x".repeat(crate::auth::min_password_len()))?;
+                Ok(session)
+            })
+            .await
+            .map_err(err_string)?
+            .map_err(err_string)?;
+            state.auth.set_session(session).await;
+            Ok(LoginOutcome { ok: true, kind: "doctor".to_string() })
+        }
+    }
+}
+
+/// Owner only: registers (code) or removes (empty code) the card of the owner, the cashier or a doctor.
+#[cfg_attr(not(feature = "embedded"), tauri::command)]
+async fn auth_card_set(
+    state: State<'_, AppState>,
+    target: String,
+    doctor_id: Option<String>,
+    code: Option<String>,
+) -> Result<crate::auth::CardStatus, String> {
+    let _ = require_owner(&state).await?;
+    let db = state.db.clone();
+    tokio::task::spawn_blocking(move || -> anyhow::Result<crate::auth::CardStatus> {
+        crate::auth::card_set(&db, target.trim(), doctor_id.as_deref(), code.as_deref())?;
+        crate::auth::card_status(&db)
+    })
+    .await
+    .map_err(err_string)?
+    .map_err(err_string)
+}
+
+#[cfg_attr(not(feature = "embedded"), tauri::command)]
+async fn auth_card_status(state: State<'_, AppState>) -> Result<crate::auth::CardStatus, String> {
+    let _ = require_owner(&state).await?;
+    let db = state.db.clone();
+    tokio::task::spawn_blocking(move || crate::auth::card_status(&db))
+        .await
+        .map_err(err_string)?
+        .map_err(err_string)
+}
+
+/// The logged-in owner, cashier or doctor changes their own password (min. 12, or 4 under PEF KONTO).
 /// Allowed while a forced change is pending; that is the only way out of it besides logout.
 #[cfg_attr(not(feature = "embedded"), tauri::command)]
 async fn auth_change_own_password(
@@ -1576,7 +1673,7 @@ async fn require_login(state: &State<'_, AppState>) -> Result<SessionKind, Strin
     .map_err(err_string)?
     .map_err(err_string)?;
     if must_change {
-        return Err(MSG_PASSWORD_CHANGE_REQUIRED.to_string());
+        return Err(msg_password_change_required());
     }
     if matches!(s, SessionKind::None) {
         state.auth.set_session(SessionKind::None).await;
@@ -6840,6 +6937,9 @@ pub fn run() {
             auth_doctor_login,
             auth_doctor_logout,
             auth_login,
+            auth_card_login,
+            auth_card_set,
+            auth_card_status,
             sef_bridge_b2b_list,
             auth_change_own_password,
             doctors_login_options,

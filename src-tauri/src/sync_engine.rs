@@ -3,6 +3,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+/// Set when the server has no doctor_accounts.card_hash column (until the next start).
+static CARD_HASH_UNSUPPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 use anyhow::{anyhow, bail, Context};
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
@@ -749,14 +752,32 @@ impl SyncEngine {
                 };
                 let url = format!("{base}/rest/v1/{table}?on_conflict={conflict_col}");
 
-                let resp = self.auth(self.client.post(&url), api_key)
-                    .header("Prefer", "resolution=merge-duplicates,return=minimal")
-                    .header("clinic_id", clinic_id)
-                    .json(&payload)
-                    .send()
-                    .await?;
-                let status = resp.status();
-                let body = resp.text().await.unwrap_or_default();
+                // 0.6.6: doctor_accounts.card_hash exists only on servers migrated for card login; an older
+                // server (or the legacy Mjeku project) refuses the unknown column → resend without it, once.
+                let mut strip_card = table == "doctor_accounts" && CARD_HASH_UNSUPPORTED.load(std::sync::atomic::Ordering::Acquire);
+                let (status, body) = loop {
+                    if strip_card {
+                        for row in payload.iter_mut() {
+                            if let Some(o) = row.as_object_mut() {
+                                o.remove("card_hash");
+                            }
+                        }
+                    }
+                    let resp = self.auth(self.client.post(&url), api_key)
+                        .header("Prefer", "resolution=merge-duplicates,return=minimal")
+                        .header("clinic_id", clinic_id)
+                        .json(&payload)
+                        .send()
+                        .await?;
+                    let status = resp.status();
+                    let body = resp.text().await.unwrap_or_default();
+                    if !status.is_success() && table == "doctor_accounts" && !strip_card && body.contains("card_hash") {
+                        CARD_HASH_UNSUPPORTED.store(true, std::sync::atomic::Ordering::Release);
+                        strip_card = true;
+                        continue;
+                    }
+                    break (status, body);
+                };
                 if !status.is_success() {
                     let parsed = serde_json::from_str::<Value>(&body).ok();
                     let json_msg = parsed

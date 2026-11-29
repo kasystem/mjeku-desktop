@@ -274,6 +274,13 @@ fn catch<F: FnOnce() -> Value + std::panic::UnwindSafe>(f: F) -> *mut c_char {
 pub extern "C" fn mjeku_embedded_start(data_dir: *const c_char, version: *const c_char) -> *mut c_char {
     let data_dir = cstr(data_dir);
     let version = cstr(version);
+    // 0.6.6: PEF KONTO Mobile appends "-pef" to the host version (4-character passwords). No new
+    // native symbol, so an iOS build that still links an older static library keeps linking.
+    let (version, pef) = match version.strip_suffix("-pef") {
+        Some(v) => (v.to_string(), true),
+        None => (version, false),
+    };
+    crate::auth::set_host_pef(pef);
     catch(move || {
         if data_dir.trim().is_empty() {
             return json!({"ok": false, "error": "data_dir mungon"});

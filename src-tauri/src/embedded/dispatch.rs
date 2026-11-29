@@ -20,6 +20,9 @@ pub const COMMANDS: &[&str] = &[
     "auth_doctor_login",
     "auth_doctor_logout",
     "auth_login",
+    "auth_card_login",
+    "auth_card_set",
+    "auth_card_status",
     "sef_bridge_b2b_list",
     "auth_change_own_password",
     "doctors_login_options",
@@ -290,6 +293,27 @@ pub async fn dispatch(app: &AppHandle, st: &'static AppState, cmd: &str, args: V
             }
             let a: A = serde_json::from_value(if args.is_null() { Value::Object(Default::default()) } else { args }).map_err(|e| Value::String(format!("invalid args for auth_login: {e}")))?;
             IntoResp::into_resp(auth_login(State(st), a.username, a.password).await)
+        }
+        "auth_card_login" => {
+            #[derive(serde::Deserialize)]
+            struct A {
+                #[serde(rename = "code")] code: String,
+            }
+            let a: A = serde_json::from_value(if args.is_null() { Value::Object(Default::default()) } else { args }).map_err(|e| Value::String(format!("invalid args for auth_card_login: {e}")))?;
+            IntoResp::into_resp(auth_card_login(State(st), a.code).await)
+        }
+        "auth_card_set" => {
+            #[derive(serde::Deserialize)]
+            struct A {
+                #[serde(rename = "target")] target: String,
+                #[serde(rename = "doctorId")] doctor_id: Option<String>,
+                #[serde(rename = "code")] code: Option<String>,
+            }
+            let a: A = serde_json::from_value(if args.is_null() { Value::Object(Default::default()) } else { args }).map_err(|e| Value::String(format!("invalid args for auth_card_set: {e}")))?;
+            IntoResp::into_resp(auth_card_set(State(st), a.target, a.doctor_id, a.code).await)
+        }
+        "auth_card_status" => {
+            IntoResp::into_resp(auth_card_status(State(st)).await)
         }
         "sef_bridge_b2b_list" => {
             IntoResp::into_resp(sef_bridge_b2b_list(State(st)).await)

@@ -501,6 +501,10 @@ pub struct DoctorAccount {
     pub created_at: String,
     pub updated_at: String,
     pub deleted: i64,
+    /// 0.6.6: SHA-256 of the doctor's login card (RFID or barcode); "" = card removed; absent = never set.
+    /// Omitted from payloads when absent so older servers/devices keep working.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub card_hash: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
