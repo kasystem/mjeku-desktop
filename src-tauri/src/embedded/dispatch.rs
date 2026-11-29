@@ -94,6 +94,7 @@ pub const COMMANDS: &[&str] = &[
     "payments_replace_for_sale",
     "payments_delete",
     "doctors_list",
+    "doctors_reconciliation",
     "doctors_upsert",
     "doctors_delete",
     "services_list",
@@ -875,6 +876,14 @@ pub async fn dispatch(app: &AppHandle, st: &'static AppState, cmd: &str, args: V
             }
             let a: A = serde_json::from_value(if args.is_null() { Value::Object(Default::default()) } else { args }).map_err(|e| Value::String(format!("invalid args for doctors_list: {e}")))?;
             IntoResp::into_resp(doctors_list(State(st), a.search).await)
+        }
+        "doctors_reconciliation" => {
+            #[derive(serde::Deserialize)]
+            struct A {
+                #[serde(rename = "date")] date: String,
+            }
+            let a: A = serde_json::from_value(if args.is_null() { Value::Object(Default::default()) } else { args }).map_err(|e| Value::String(format!("invalid args for doctors_reconciliation: {e}")))?;
+            IntoResp::into_resp(doctors_reconciliation(State(st), a.date).await)
         }
         "doctors_upsert" => {
             #[derive(serde::Deserialize)]

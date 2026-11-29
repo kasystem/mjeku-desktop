@@ -3273,9 +3273,9 @@ async fn doctors_list(
     .map_err(err_string)
 }
 
-#[tauri::command]
+#[cfg_attr(not(feature = "embedded"), tauri::command)]
 async fn doctors_reconciliation(
-    state: tauri::State<'_, AppState>,
+    state: State<'_, AppState>,
     date: String,
 ) -> Result<Vec<crate::models::DoctorReconRow>, String> {
     let session = require_login(&state).await?;
@@ -3293,7 +3293,7 @@ async fn doctors_reconciliation(
     .map_err(err_string)
 }
 
-#[tauri::command]
+#[cfg_attr(not(feature = "embedded"), tauri::command)]
 async fn doctors_upsert(
     state: State<'_, AppState>,
     doctor: DoctorUpsertInput,
