@@ -1814,6 +1814,7 @@ pub struct PrescriptionPdfData {
     pub format: String,            // a4 | a5 | termik
     pub kind: String,              // recete | udhezim
     pub doc_title: Option<String>, // titulli i udhezimit, p.sh. "Udhezim per Prizren"
+    pub number: Option<String>,    // numri "RC-2026-1-0042" (UD per udhezim); bosh ne parapamje
     pub date: String,              // YYYY-MM-DD
     pub doctor_name: Option<String>,
     pub doctor_title: Option<String>,
@@ -1845,12 +1846,14 @@ fn center_x(page_w: f32, text: &str, sz: f32) -> f32 {
 pub fn render_prescription_pdf(data: &PrescriptionPdfData) -> anyhow::Result<Vec<u8>> {
     let (pw, ph, ml): (f32, f32, f32) = match data.format.as_str() {
         "a5" => (148.0, 210.0, 10.0),
-        "termik" => (80.0, 210.0, 4.0),
+        // Termik: 80mm ("termik" i vjetër ose "80") dhe 58mm ("58").
+        "termik" | "80" => (80.0, 210.0, 4.0),
+        "58" => (58.0, 210.0, 3.0),
         _ => (210.0, 297.0, 16.0),
     };
     let cr = pw - ml;
     let cw = cr - ml;
-    let is_thermal = data.format == "termik";
+    let is_thermal = matches!(data.format.as_str(), "termik" | "80" | "58");
     let lh: f32 = if is_thermal { 4.6 } else { 6.0 };
     let base_sz: f32 = if is_thermal { 7.5 } else { 9.5 };
 
@@ -1907,7 +1910,10 @@ pub fn render_prescription_pdf(data: &PrescriptionPdfData) -> anyhow::Result<Vec
         c_warm(),
     );
     y -= lh;
-    let date_line = format!("Data: {}", fmt_date(&data.date));
+    let date_line = match data.number.as_deref().map(str::trim).filter(|x| !x.is_empty()) {
+        Some(nr) => format!("Nr. {}   ·   Data: {}", nr, fmt_date(&data.date)),
+        None => format!("Data: {}", fmt_date(&data.date)),
+    };
     ctxt_l(
         &layer,
         &font,

@@ -187,9 +187,24 @@ pub struct Doctor {
     pub phone: Option<String>,
     pub email: Option<String>,
     pub notes: Option<String>,
+    /// Modulet (departamentet) ku punon mjeku, CSV e çelësave (p.sh. "internisti,psikiatri").
+    /// Admini i cakton te "Mjekët"; sinkronizohet me payload-in e mjekut.
+    #[serde(default)]
+    pub modules: Option<String>,
     pub created_at: String,
     pub updated_at: String,
     pub deleted: i64,
+}
+
+/// Barazimi me mjekun për një ditë: sa vizita, receta, fatura dhe shuma për çdo mjek.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DoctorReconRow {
+    pub doctor_id: String,
+    pub doctor_name: String,
+    pub visits: i64,
+    pub prescriptions: i64,
+    pub invoices: i64,
+    pub invoices_total: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -201,6 +216,8 @@ pub struct DoctorLoginOption {
     pub specialty: Option<String>,
     pub has_account: bool,
     pub is_admin: bool,
+    #[serde(default)]
+    pub modules: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -213,6 +230,8 @@ pub struct DoctorUpsertInput {
     pub phone: Option<String>,
     pub email: Option<String>,
     pub notes: Option<String>,
+    #[serde(default)]
+    pub modules: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -719,6 +738,9 @@ pub struct Prescription {
     pub kind: String, // recete | udhezim
     pub title: String,
     pub content: String,
+    /// Numri i recetës/udhëzimit: "RC-{vit}-{PC}-{radha}" (UD për udhëzim), i caktuar kur ruhet.
+    #[serde(default)]
+    pub number: Option<String>,
     pub created_at: String,
     pub updated_at: String,
     #[serde(default)]

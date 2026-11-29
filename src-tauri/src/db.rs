@@ -3303,9 +3303,17 @@ impl Db {
         }
 
         // doctors
-        for (col, ddl) in [("code", "TEXT"), ("title", "TEXT"), ("specialty", "TEXT")] {
+        for (col, ddl) in [
+            ("code", "TEXT"),
+            ("title", "TEXT"),
+            ("specialty", "TEXT"),
+            ("modules", "TEXT NOT NULL DEFAULT ''"),
+        ] {
             Self::add_column_if_missing(conn, "doctors", col, ddl)?;
         }
+
+        // prescriptions: numri i recetës/udhëzimit (RC/UD-{vit}-{PC}-{radha}).
+        Self::add_column_if_missing(conn, "prescriptions", "number", "TEXT")?;
 
         // doctor_accounts (make syncable)
         for (col, ddl) in [("clinic_id", "TEXT"), ("deleted", "INTEGER DEFAULT 0")] {
@@ -6659,7 +6667,7 @@ impl Db {
         Ok(
       conn
         .query_row(
-          "SELECT id, code, name, title, specialty, phone, email, notes, created_at, updated_at, deleted FROM doctors WHERE id=?1",
+          "SELECT id, code, name, title, specialty, phone, email, notes, created_at, updated_at, deleted, COALESCE(modules,'') FROM doctors WHERE id=?1",
           params![id],
           |row| {
             Ok(Doctor {
@@ -6674,6 +6682,7 @@ impl Db {
               created_at: row.get(8)?,
               updated_at: row.get(9)?,
               deleted: row.get(10)?,
+              modules: row.get(11)?,
             })
           },
         )
@@ -6690,7 +6699,7 @@ impl Db {
         Ok(
       conn
         .query_row(
-          "SELECT id, code, name, title, specialty, phone, email, notes, created_at, updated_at, deleted
+          "SELECT id, code, name, title, specialty, phone, email, notes, created_at, updated_at, deleted, COALESCE(modules,'')
            FROM doctors
            WHERE deleted = 0 AND LOWER(COALESCE(code,'')) = LOWER(?1)
            LIMIT 1",
@@ -6708,6 +6717,7 @@ impl Db {
               created_at: row.get(8)?,
               updated_at: row.get(9)?,
               deleted: row.get(10)?,
+              modules: row.get(11)?,
             })
           },
         )
@@ -6836,7 +6846,7 @@ impl Db {
         if let Some(s) = search.filter(|x| !x.trim().is_empty()) {
             let like = format!("%{}%", s.trim());
             let mut stmt = conn.prepare(
-        "SELECT id, code, name, title, specialty, phone, email, notes, created_at, updated_at, deleted
+        "SELECT id, code, name, title, specialty, phone, email, notes, created_at, updated_at, deleted, COALESCE(modules,'')
          FROM doctors
          WHERE deleted = 0 AND (name LIKE ?1 OR phone LIKE ?1 OR email LIKE ?1 OR COALESCE(code,'') LIKE ?1)
          ORDER BY updated_at DESC
@@ -6855,6 +6865,7 @@ impl Db {
                     created_at: row.get(8)?,
                     updated_at: row.get(9)?,
                     deleted: row.get(10)?,
+                    modules: row.get(11)?,
                 })
             })?;
             for r in rows {
@@ -6864,7 +6875,7 @@ impl Db {
         }
 
         let mut stmt = conn.prepare(
-      "SELECT id, code, name, title, specialty, phone, email, notes, created_at, updated_at, deleted
+      "SELECT id, code, name, title, specialty, phone, email, notes, created_at, updated_at, deleted, COALESCE(modules,'')
        FROM doctors
        WHERE deleted = 0
        ORDER BY updated_at DESC
@@ -6883,6 +6894,7 @@ impl Db {
                 created_at: row.get(8)?,
                 updated_at: row.get(9)?,
                 deleted: row.get(10)?,
+                modules: row.get(11)?,
             })
         })?;
         for r in rows {
@@ -6896,7 +6908,8 @@ impl Db {
         let mut stmt = conn.prepare(
             "SELECT d.id, d.code, d.name, d.title, d.specialty,
               CASE WHEN a.doctor_id IS NULL THEN 0 ELSE 1 END AS has_account,
-              COALESCE(a.is_admin, 0) AS is_admin
+              COALESCE(a.is_admin, 0) AS is_admin,
+              COALESCE(d.modules,'') AS modules
        FROM doctors d
        LEFT JOIN doctor_accounts a ON a.doctor_id = d.id
        WHERE d.deleted = 0
@@ -6911,6 +6924,7 @@ impl Db {
                 specialty: row.get(4)?,
                 has_account: row.get::<_, i64>(5)? == 1,
                 is_admin: row.get::<_, i64>(6)? == 1,
+                modules: row.get(7)?,
             })
         })?;
         let mut out = Vec::new();
@@ -6918,6 +6932,51 @@ impl Db {
             out.push(r?);
         }
         Ok(out)
+    }
+
+    /// Barazimi me mjekun për një datë (YYYY-MM-DD): vizita, receta, fatura dhe shuma për çdo mjek.
+    /// `only_doctor` = Some(id) kthen vetëm atë mjek (mjeku sheh të vetat); None = të gjithë (admini).
+    pub fn doctors_reconciliation(
+        &self,
+        date: &str,
+        only_doctor: Option<&str>,
+    ) -> anyhow::Result<Vec<crate::models::DoctorReconRow>> {
+        let date = date.trim();
+        if date.is_empty() {
+            bail!("date eshte i detyrueshem");
+        }
+        let conn = self.conn()?;
+        let mut sql = String::from(
+            "SELECT d.id, d.name,
+               (SELECT COUNT(1) FROM visits v WHERE v.doctor_id = d.id AND v.deleted = 0 AND v.date = ?1) AS visits,
+               (SELECT COUNT(1) FROM prescriptions p WHERE p.doctor_id = d.id AND p.deleted = 0 AND substr(p.created_at,1,10) = ?1) AS prescriptions,
+               (SELECT COUNT(1) FROM sales s JOIN visits v2 ON v2.id = s.id WHERE v2.doctor_id = d.id AND s.deleted = 0 AND v2.deleted = 0 AND s.date = ?1) AS invoices,
+               (SELECT COALESCE(SUM(s.total),0) FROM sales s JOIN visits v3 ON v3.id = s.id WHERE v3.doctor_id = d.id AND s.deleted = 0 AND v3.deleted = 0 AND s.date = ?1) AS invoices_total
+             FROM doctors d
+             WHERE d.deleted = 0",
+        );
+        if only_doctor.is_some() {
+            sql.push_str(" AND d.id = ?2");
+        }
+        sql.push_str(" ORDER BY d.name ASC");
+        let mut stmt = conn.prepare(&sql)?;
+        let map = |row: &rusqlite::Row| {
+            Ok(crate::models::DoctorReconRow {
+                doctor_id: row.get(0)?,
+                doctor_name: row.get(1)?,
+                visits: row.get(2)?,
+                prescriptions: row.get(3)?,
+                invoices: row.get(4)?,
+                invoices_total: row.get(5)?,
+            })
+        };
+        let rows: Vec<crate::models::DoctorReconRow> = match only_doctor {
+            Some(did) => stmt
+                .query_map(params![date, did], map)?
+                .collect::<Result<_, _>>()?,
+            None => stmt.query_map(params![date], map)?.collect::<Result<_, _>>()?,
+        };
+        Ok(rows)
     }
 
     pub fn doctors_upsert(&self, input: DoctorUpsertInput) -> anyhow::Result<Doctor> {
@@ -6941,6 +7000,11 @@ impl Db {
         let phone = input.phone;
         let email = input.email;
         let notes = input.notes;
+        // Modulet (CSV e çelësave të departamenteve) — i cakton admini; bosh kur s'ka.
+        let modules = input
+            .modules
+            .map(|x| x.trim().to_string())
+            .unwrap_or_default();
         let now = now_iso();
 
         let mut conn = self.conn()?;
@@ -6970,8 +7034,8 @@ impl Db {
         let created_at = existing_created_at.unwrap_or_else(|| now.clone());
 
         tx.execute(
-      "INSERT INTO doctors (id, code, name, title, specialty, phone, email, notes, created_at, updated_at, deleted)
-       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0)
+      "INSERT INTO doctors (id, code, name, title, specialty, phone, email, notes, created_at, updated_at, deleted, modules)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, ?11)
        ON CONFLICT(id) DO UPDATE SET
          code=excluded.code,
          name=excluded.name,
@@ -6980,6 +7044,7 @@ impl Db {
          phone=excluded.phone,
          email=excluded.email,
          notes=excluded.notes,
+         modules=excluded.modules,
          updated_at=excluded.updated_at,
          deleted=excluded.deleted",
       params![
@@ -6992,7 +7057,8 @@ impl Db {
         &email,
         &notes,
         &created_at,
-        &now
+        &now,
+        &modules
       ],
     )?;
         let row = Doctor {
@@ -7004,6 +7070,7 @@ impl Db {
             phone,
             email,
             notes,
+            modules: Some(modules.clone()),
             created_at: created_at.clone(),
             updated_at: now.clone(),
             deleted: 0,
@@ -7048,7 +7115,7 @@ impl Db {
         }
         let row = tx
       .query_row(
-        "SELECT id, code, name, title, specialty, phone, email, notes, created_at, updated_at, deleted FROM doctors WHERE id=?1",
+        "SELECT id, code, name, title, specialty, phone, email, notes, created_at, updated_at, deleted, COALESCE(modules,'') FROM doctors WHERE id=?1",
         params![id],
         |r| {
           Ok(Doctor {
@@ -7063,6 +7130,7 @@ impl Db {
             created_at: r.get(8)?,
             updated_at: r.get(9)?,
             deleted: r.get(10)?,
+            modules: r.get(11)?,
           })
         },
       )
@@ -9036,8 +9104,8 @@ impl Db {
     pub fn apply_remote_doctor(&self, row: &Doctor) -> anyhow::Result<()> {
         let conn = self.conn()?;
         conn.execute(
-      "INSERT INTO doctors (id, code, name, title, specialty, phone, email, notes, created_at, updated_at, deleted)
-       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+      "INSERT INTO doctors (id, code, name, title, specialty, phone, email, notes, created_at, updated_at, deleted, modules)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
        ON CONFLICT(id) DO UPDATE SET
          code=excluded.code,
          name=excluded.name,
@@ -9046,6 +9114,7 @@ impl Db {
          phone=excluded.phone,
          email=excluded.email,
          notes=excluded.notes,
+         modules=excluded.modules,
          created_at=excluded.created_at,
          updated_at=excluded.updated_at,
          deleted=excluded.deleted",
@@ -9060,7 +9129,8 @@ impl Db {
         row.notes,
         row.created_at,
         row.updated_at,
-        row.deleted
+        row.deleted,
+        row.modules.clone().unwrap_or_default()
       ],
     )?;
         Ok(())
@@ -9953,7 +10023,7 @@ impl Db {
     ) -> anyhow::Result<Vec<crate::models::Prescription>> {
         let conn = self.conn()?;
         let mut sql = String::from(
-            "SELECT id, visit_id, client_id, doctor_id, kind, title, content, created_at, updated_at, deleted
+            "SELECT id, visit_id, client_id, doctor_id, kind, title, content, created_at, updated_at, deleted, number
              FROM prescriptions WHERE deleted=0",
         );
         let mut args: Vec<String> = Vec::new();
@@ -9984,21 +10054,38 @@ impl Db {
                     created_at: r.get(7)?,
                     updated_at: r.get(8)?,
                     deleted: r.get(9)?,
+                    number: r.get(10)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
     }
 
+    /// Radha tjetër e lirë e numrit të recetës/udhëzimit për këtë pajisje (PC) dhe vit:
+    /// "RC-{vit}-{PC}-{0000}" (UD për udhëzim). Numëron vetëm numrat e kësaj pajisjeje, pa përplasje.
+    pub fn prescriptions_next_number(&self, kind: &str, device: &str, year: &str) -> anyhow::Result<String> {
+        let prefix = if kind.eq_ignore_ascii_case("udhezim") { "UD" } else { "RC" };
+        let dev: String = device.chars().filter(|c| c.is_ascii_digit()).collect();
+        let dev = if dev.is_empty() { "1".to_string() } else { dev };
+        let like = format!("{}-{}-{}-%", prefix, year, dev);
+        let conn = self.conn()?;
+        let used: i64 = conn.query_row(
+            "SELECT COUNT(1) FROM prescriptions WHERE kind=?1 AND number LIKE ?2",
+            params![kind, like],
+            |r| r.get(0),
+        )?;
+        Ok(format!("{}-{}-{}-{:04}", prefix, year, dev, used + 1))
+    }
+
     pub fn prescriptions_upsert(&self, row: &crate::models::Prescription) -> anyhow::Result<()> {
         let conn = self.conn()?;
         conn.execute(
-            "INSERT INTO prescriptions (id, visit_id, client_id, doctor_id, kind, title, content, created_at, updated_at, deleted)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,0)
+            "INSERT INTO prescriptions (id, visit_id, client_id, doctor_id, kind, title, content, number, created_at, updated_at, deleted)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,0)
              ON CONFLICT(id) DO UPDATE SET visit_id=excluded.visit_id, client_id=excluded.client_id,
                doctor_id=excluded.doctor_id, kind=excluded.kind, title=excluded.title,
-               content=excluded.content, updated_at=excluded.updated_at",
-            params![row.id, row.visit_id, row.client_id, row.doctor_id, row.kind, row.title, row.content, row.created_at, row.updated_at],
+               content=excluded.content, number=excluded.number, updated_at=excluded.updated_at",
+            params![row.id, row.visit_id, row.client_id, row.doctor_id, row.kind, row.title, row.content, row.number, row.created_at, row.updated_at],
         )?;
         let payload = serde_json::to_string(row)?;
         Self::queue_replace_pending_conn(
@@ -10027,12 +10114,12 @@ impl Db {
     pub fn apply_remote_prescription(&self, r: &crate::models::Prescription) -> anyhow::Result<()> {
         let conn = self.conn()?;
         conn.execute(
-            "INSERT INTO prescriptions (id, visit_id, client_id, doctor_id, kind, title, content, created_at, updated_at, deleted)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
+            "INSERT INTO prescriptions (id, visit_id, client_id, doctor_id, kind, title, content, number, created_at, updated_at, deleted)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
              ON CONFLICT(id) DO UPDATE SET visit_id=excluded.visit_id, client_id=excluded.client_id,
                doctor_id=excluded.doctor_id, kind=excluded.kind, title=excluded.title, content=excluded.content,
-               created_at=excluded.created_at, updated_at=excluded.updated_at, deleted=excluded.deleted",
-            params![r.id, r.visit_id, r.client_id, r.doctor_id, r.kind, r.title, r.content, r.created_at, r.updated_at, r.deleted],
+               number=excluded.number, created_at=excluded.created_at, updated_at=excluded.updated_at, deleted=excluded.deleted",
+            params![r.id, r.visit_id, r.client_id, r.doctor_id, r.kind, r.title, r.content, r.number, r.created_at, r.updated_at, r.deleted],
         )?;
         Ok(())
     }

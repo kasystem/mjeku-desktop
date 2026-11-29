@@ -3273,7 +3273,27 @@ async fn doctors_list(
     .map_err(err_string)
 }
 
-#[cfg_attr(not(feature = "embedded"), tauri::command)]
+#[tauri::command]
+async fn doctors_reconciliation(
+    state: tauri::State<'_, AppState>,
+    date: String,
+) -> Result<Vec<crate::models::DoctorReconRow>, String> {
+    let session = require_login(&state).await?;
+    let db = state.db.clone();
+    tokio::task::spawn_blocking(move || match session {
+        // Mjeku jo-admin sheh vetëm të vetat; admini i sheh të gjithë mjekët.
+        SessionKind::Doctor {
+            doctor_id,
+            is_admin: false,
+        } => db.doctors_reconciliation(&date, Some(&doctor_id)),
+        _ => db.doctors_reconciliation(&date, None),
+    })
+    .await
+    .map_err(err_string)?
+    .map_err(err_string)
+}
+
+#[tauri::command]
 async fn doctors_upsert(
     state: State<'_, AppState>,
     doctor: DoctorUpsertInput,
@@ -4384,6 +4404,15 @@ async fn visit_export_pdf(
             lines,
             total,
         };
+
+        // Printeri i Raportit Mjekësor (Cilësimet). Çelësi i pavendosur kurrë => printohet (A4 si më parë);
+        // i vendosur bosh (ose vlerë e panjohur) => raporti NUK printohet fare.
+        if let Some(v) = db.setting_get("raport_print_format").ok().flatten() {
+            let f = v.trim().to_lowercase();
+            if !matches!(f.as_str(), "a4" | "a5" | "termik" | "80" | "58") {
+                return Err("Printimi i raportit mjekësor është i çaktivizuar te Cilësimet.".to_string());
+            }
+        }
 
         let pdf_bytes = crate::invoice::render_visit_pdf(&data).map_err(err_string)?;
 
@@ -5580,13 +5609,15 @@ async fn prescription_export_pdf(
             .setting_get("clinic_name")
             .map_err(err_string)?
             .unwrap_or_else(|| "Klinika".to_string());
-        let format = db
-            .setting_get("print_format")
-            .ok()
-            .flatten()
-            .map(|f| f.trim().to_lowercase())
-            .filter(|f| matches!(f.as_str(), "a4" | "a5" | "termik"))
-            .unwrap_or_else(|| "a4".to_string());
+        // Printeri i recetave (Cilësimet). Çelësi i pavendosur kurrë => A4 si më parë;
+        // i vendosur bosh (ose vlerë e panjohur) => receta NUK printohet fare.
+        let format = match db.setting_get("print_format").ok().flatten() {
+            None => "a4".to_string(),
+            Some(v) => v.trim().to_lowercase(),
+        };
+        if !matches!(format.as_str(), "a4" | "a5" | "termik" | "80" | "58") {
+            return Err("Printimi i recetës është i çaktivizuar te Cilësimet.".to_string());
+        }
 
         let logo_png: Option<Vec<u8>> =
             db.setting_get("clinic_logo_path")
@@ -5680,6 +5711,22 @@ async fn prescription_export_pdf(
             (None, None, None)
         };
 
+        // Numri i recetës/udhëzimit — caktohet vetëm kur ruhet (jo në parapamje), që të mos harxhohen numra.
+        // Pjesa e PC-së vjen nga Cilësimet ("device_number", parazgjedhje 1).
+        let number: Option<String> = if save {
+            let device = db
+                .setting_get("device_number")
+                .ok()
+                .flatten()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "1".to_string());
+            let year = if date.len() >= 4 { date[0..4].to_string() } else { chrono::Local::now().format("%Y").to_string() };
+            db.prescriptions_next_number(&kind, &device, &year).ok()
+        } else {
+            None
+        };
+
         // Ruaje ne DB (sinkronizohet ne background) nese kerkohet.
         if save {
             let now = crate::util::now_iso();
@@ -5691,6 +5738,7 @@ async fn prescription_export_pdf(
                 kind: kind.clone(),
                 title: title.clone().unwrap_or_default(),
                 content: content_final.clone().unwrap_or_default(),
+                number: number.clone(),
                 created_at: now.clone(),
                 updated_at: now,
                 deleted: 0,
@@ -5704,6 +5752,7 @@ async fn prescription_export_pdf(
             format,
             kind: kind.clone(),
             doc_title: title.clone(),
+            number,
             date,
             doctor_name,
             doctor_title,
@@ -6914,6 +6963,7 @@ pub fn run() {
             payments_replace_for_sale,
             payments_delete,
             doctors_list,
+            doctors_reconciliation,
             doctors_upsert,
             doctors_delete,
             services_list,
