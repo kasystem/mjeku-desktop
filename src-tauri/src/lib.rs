@@ -32,9 +32,11 @@ pub(crate) fn rt_spawn<F>(f: F)
 where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
+    // 2026-11-30: ishte `crate::rt_spawn(f)` (thirrje e vetvetes) → LLVM e bën lak të pafund: Mjeku në Windows
+    // ngecte me ekran të bardhë dhe 100% CPU që në nisje (0.6.5 dhe 0.6.6).
     #[cfg(not(feature = "embedded"))]
     {
-        crate::rt_spawn(f);
+        let _ = tauri::async_runtime::spawn(f);
     }
     #[cfg(feature = "embedded")]
     {
