@@ -3398,6 +3398,10 @@ async fn doctors_upsert(
     doctor: DoctorUpsertInput,
 ) -> Result<Doctor, String> {
     let _ = require_owner(&state).await?;
+    // 2026-11-30 (pronari): përdoruesi (kodi i hyrjes) i mjekut është i detyrueshëm kur ruhet nga ekrani.
+    if doctor.code.as_deref().map(str::trim).unwrap_or("").is_empty() {
+        return Err("Përdoruesi i mjekut është i detyrueshëm (p.sh. DR01).".to_string());
+    }
     let db = state.db.clone();
     let row = tokio::task::spawn_blocking(move || db.doctors_upsert(doctor))
         .await
