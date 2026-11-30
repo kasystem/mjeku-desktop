@@ -568,47 +568,51 @@ async fn printers_list() -> Result<Vec<String>, String> {
     }
 }
 
+// 2026-11-30: printimi pa Acrobat/lexues PDF dhe pa dritare konsole. Skripti vizaton PDF-në me
+// Windows.Data.Pdf dhe e dërgon te printeri me letrën e PDF-së (A4/A5). Printerët "Generic / Text Only"
+// (termikë/tekst) refuzohen me mesazh të qartë, sepse nuk mund të printojnë PDF.
+#[cfg(target_os = "windows")]
+const PRINT_PDF_PS1: &str = include_str!("print_pdf.ps1");
+
+#[cfg(target_os = "windows")]
 fn print_pdf_to_windows_printer(pdf_bytes: &[u8], printer_name: &str) -> anyhow::Result<()> {
-    let file_name = format!("mjeku-print-{}.pdf", uuid::Uuid::new_v4());
-    let pdf_path = std::env::temp_dir().join(&file_name);
+    use std::os::windows::process::CommandExt;
+    let id = uuid::Uuid::new_v4();
+    let dir = std::env::temp_dir();
+    let pdf_path = dir.join(format!("mjeku-print-{id}.pdf"));
+    let ps1_path = dir.join(format!("mjeku-print-{id}.ps1"));
     std::fs::write(&pdf_path, pdf_bytes)?;
-
-    let pdf_str = pdf_path.to_string_lossy().replace('\'', "''");
-    let pr_str = printer_name.trim().replace('\'', "''");
-
-    let script = format!(
-        "$file='{pdf}'; $pr='{pr}'; \
-         $sh=New-Object -ComObject Shell.Application; \
-         $d=[IO.Path]::GetDirectoryName($file); \
-         $n=[IO.Path]::GetFileName($file); \
-         $item=$sh.NameSpace($d).ParseName($n); \
-         if ($item) {{ $item.InvokeVerbEx('printto',$pr) }} \
-         else {{ Start-Process -FilePath $file -Verb PrintTo -ArgumentList $pr }}; \
-         Start-Sleep 6",
-        pdf = pdf_str,
-        pr = pr_str
-    );
-
-    let status = std::process::Command::new("powershell")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-Command",
-            &script,
-        ])
-        .status()?;
-
+    // BOM që PowerShell 5.1 ta lexojë skriptin si UTF-8.
+    let mut script = vec![0xEF, 0xBB, 0xBF];
+    script.extend_from_slice(PRINT_PDF_PS1.as_bytes());
+    std::fs::write(&ps1_path, script)?;
+    let printer = printer_name.trim().to_string();
+    let output = std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"])
+        .arg(&ps1_path)
+        .arg("-File").arg(&pdf_path)
+        .arg("-Printer").arg(&printer)
+        .creation_flags(0x08000000)
+        .output();
     let _ = std::fs::remove_file(&pdf_path);
-
-    if !status.success() {
-        anyhow::bail!(
-            "Printimi dështoi (kod {:?}). Kontrolloni emrin e printerit te Cilësimet.",
-            status.code()
-        );
+    let _ = std::fs::remove_file(&ps1_path);
+    let output = output?;
+    let err = String::from_utf8_lossy(&output.stderr).to_string();
+    match output.status.code() {
+        Some(0) => Ok(()),
+        Some(3) => anyhow::bail!("Printeri \"{printer}\" nuk u gjet në këtë PC. Zgjidhe sërish te Cilësimet."),
+        Some(4) => anyhow::bail!(
+            "Printeri \"{printer}\" është printer teksti/termik (driver \"Generic / Text Only\"): printon test page, por jo PDF A4/A5. Zgjidh te Cilësimet një printer me driver-in e vet (p.sh. laser A4/A5), ose instalo driver-in e prodhuesit për këtë printer."
+        ),
+        Some(5) => anyhow::bail!("PDF-ja nuk u përgatit për printim: {}", err.trim()),
+        code => anyhow::bail!("Printimi te \"{printer}\" dështoi (kod {:?}): {}", code, err.trim()),
     }
-    Ok(())
+}
+
+#[cfg(not(target_os = "windows"))]
+#[allow(dead_code)]
+fn print_pdf_to_windows_printer(_pdf_bytes: &[u8], _printer_name: &str) -> anyhow::Result<()> {
+    anyhow::bail!("Printimi direkt mbështetet vetëm në Windows.")
 }
 
 #[cfg_attr(not(feature = "embedded"), tauri::command)]
@@ -4375,7 +4379,9 @@ async fn visit_export_pdf(
     app: AppHandle,
     state: State<'_, AppState>,
     visit_id: String,
+    print: Option<bool>,
 ) -> Result<String, String> {
+    let print = print.unwrap_or(false);
     let session = require_login(&state).await?;
     let visit_id = visit_id.trim().to_string();
     if visit_id.is_empty() {
@@ -4539,6 +4545,21 @@ async fn visit_export_pdf(
         }
 
         let pdf_bytes = crate::invoice::render_visit_pdf(&data).map_err(err_string)?;
+
+        // 2026-11-30: Raporti mjekësor mund të printohet direkt (default te dialogu: Printo).
+        // Printeri: "raport_printer_name" → printeri i recetave → printeri SEF.
+        #[cfg(all(desktop, target_os = "windows"))]
+        if print {
+            let pick = |k: &str| db.setting_get(k).ok().flatten().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+            let printer = pick("raport_printer_name")
+                .or_else(|| pick("prescription_printer_name"))
+                .or_else(|| pick(SEF_PRINTER_NAME_KEY))
+                .ok_or_else(|| "Zgjidh printerin e raportit mjekësor te Cilësimet.".to_string())?;
+            print_pdf_to_windows_printer(&pdf_bytes, &printer).map_err(err_string)?;
+            return Ok(format!("Raporti mjekësor u dërgua në printerin {}.", printer));
+        }
+        #[cfg(not(all(desktop, target_os = "windows")))]
+        let _ = print;
 
         #[cfg(mobile)]
         {
