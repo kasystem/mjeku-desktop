@@ -23,13 +23,132 @@ const KEY_SESSION: &str = "session";
 const KEY_SESSION_EXPIRES_AT: &str = "session_expires_at";
 const SESSION_LIFETIME_HOURS: i64 = 12;
 
-/// Minimum length for every Mjeku password that is set or changed (same rule as PROGRAMERI POS).
-pub const MIN_PASSWORD_LEN: usize = 12;
+/// Minimum length for every Mjeku password that is set or changed (same rule as PROGRAMERI POS):
+/// 12 (SEF / standalone); 4 when Mjeku runs under PEF KONTO (owner decision 2026-11-29, same as P KONTO).
+pub const SEF_MIN_PASSWORD_LEN: usize = 12;
+pub const PEF_MIN_PASSWORD_LEN: usize = 4;
+static HOST_PEF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Set by the embedded host (PEF KONTO Mobile) before start.
+pub fn set_host_pef(value: bool) {
+    HOST_PEF.store(value, std::sync::atomic::Ordering::Release);
+}
+
+/// Mjeku opened by PEF KONTO: on Windows POS sets PROGRAMERI_HOST_EDITION=PEF on every launch
+/// (and PROGRAMERI_MJEKU_LAUNCH_MODE=pef-launch-only); Mobile appends "-pef" to the host version.
+pub fn host_is_pef() -> bool {
+    HOST_PEF.load(std::sync::atomic::Ordering::Acquire)
+        || std::env::var("PROGRAMERI_HOST_EDITION").map(|v| v.trim().eq_ignore_ascii_case("PEF")).unwrap_or(false)
+        || std::env::var("PROGRAMERI_MJEKU_LAUNCH_MODE").as_deref() == Ok("pef-launch-only")
+}
+
+pub fn min_password_len() -> usize {
+    min_password_len_for(host_is_pef())
+}
+
+pub fn min_password_len_for(pef: bool) -> usize {
+    if pef {
+        PEF_MIN_PASSWORD_LEN
+    } else {
+        SEF_MIN_PASSWORD_LEN
+    }
+}
+
+// 0.6.6 (owner 2026-11-29): login with a card (RFID reader or barcode scanner, both type like a keyboard).
+// Only a SHA-256 of the card code is stored. Doctors: doctor_accounts.card_hash (synced to the clinic's
+// devices). Owner / cashier: local settings, like their passwords.
+const KEY_OWNER_CARD: &str = "owner_card_hash";
+const KEY_CASHIER_CARD: &str = "cashier_card_hash";
+const CARD_MIN_LEN: usize = 4;
+const CARD_MAX_LEN: usize = 128;
+
+/// Normalised card code → stored hash; None when the code is too short/long.
+pub fn card_hash(code: &str) -> Option<String> {
+    let c: String = code.chars().filter(|ch| !ch.is_whitespace() && !ch.is_control()).collect();
+    let n = c.chars().count();
+    if n < CARD_MIN_LEN || n > CARD_MAX_LEN {
+        return None;
+    }
+    Some(sha256_hex(&format!("mjeku-card-v1:{c}")))
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum CardMatch {
+    Owner,
+    Cashier,
+    Doctor(String),
+}
+
+pub fn card_lookup(db: &Db, code: &str) -> anyhow::Result<Option<CardMatch>> {
+    let Some(h) = card_hash(code) else {
+        return Ok(None);
+    };
+    let same = |key: &str| -> anyhow::Result<bool> {
+        Ok(db.setting_get(key)?.map(|v| !v.trim().is_empty() && v.trim() == h).unwrap_or(false))
+    };
+    if same(KEY_OWNER_CARD)? {
+        return Ok(Some(CardMatch::Owner));
+    }
+    if same(KEY_CASHIER_CARD)? {
+        return Ok(Some(CardMatch::Cashier));
+    }
+    Ok(db.doctor_id_by_card_hash(&h)?.map(CardMatch::Doctor))
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct CardStatus {
+    pub owner: bool,
+    pub cashier: bool,
+    pub doctors: Vec<String>,
+}
+
+pub fn card_status(db: &Db) -> anyhow::Result<CardStatus> {
+    let has = |key: &str| -> anyhow::Result<bool> {
+        Ok(db.setting_get(key)?.map(|v| !v.trim().is_empty()).unwrap_or(false))
+    };
+    Ok(CardStatus {
+        owner: has(KEY_OWNER_CARD)?,
+        cashier: has(KEY_CASHIER_CARD)?,
+        doctors: db.doctor_ids_with_card()?,
+    })
+}
+
+/// target: "owner" | "cashier" | "doctor" (with doctor_id). code None/empty removes the card.
+/// A card can belong to one account only.
+pub fn card_set(db: &Db, target: &str, doctor_id: Option<&str>, code: Option<&str>) -> anyhow::Result<()> {
+    let code = code.map(str::trim).filter(|c| !c.is_empty());
+    let hash = match code {
+        Some(c) => card_hash(c).ok_or_else(|| anyhow!("kodi i karteles duhet te kete {CARD_MIN_LEN}-{CARD_MAX_LEN} karaktere"))?,
+        None => String::new(),
+    };
+    if let Some(c) = code {
+        let wanted = match target {
+            "owner" => CardMatch::Owner,
+            "cashier" => CardMatch::Cashier,
+            _ => CardMatch::Doctor(doctor_id.unwrap_or_default().to_string()),
+        };
+        if let Some(existing) = card_lookup(db, c)? {
+            if existing != wanted {
+                bail!("kjo kartele eshte e regjistruar per nje perdorues tjeter");
+            }
+        }
+    }
+    match target {
+        "owner" => db.setting_set(KEY_OWNER_CARD, &hash)?,
+        "cashier" => db.setting_set(KEY_CASHIER_CARD, &hash)?,
+        "doctor" => {
+            let id = doctor_id.map(str::trim).filter(|d| !d.is_empty()).ok_or_else(|| anyhow!("doctor_id mungon"))?;
+            db.doctor_card_set(id, &hash)?;
+        }
+        _ => bail!("perdorues i panjohur per kartelen"),
+    }
+    Ok(())
+}
 /// Default owner login restored once on every existing installation (owner decision 2026-11-08).
 pub const DEFAULT_OWNER_USERNAME: &str = "admin";
 pub const DEFAULT_OWNER_PASSWORD: &str = "admin12345678";
 const KEY_OWNER_DEFAULT_RESET_V1: &str = "owner_default_password_reset_v1";
-/// Session whose password is shorter than MIN_PASSWORD_LEN: "owner" | "cashier" | "doctor:<id>".
+/// Session whose password is shorter than min_password_len(): "owner" | "cashier" | "doctor:<id>".
 /// While set, every protected command is refused until that password is changed.
 const KEY_PASSWORD_CHANGE_REQUIRED: &str = "password_change_required";
 /// "keep" (default): stay logged in, like Restaurant without automatic logout.
@@ -81,6 +200,8 @@ pub struct AuthStateInfo {
     pub admin_unlocked: bool,
     // Current active session (shared user or doctor).
     pub session: SessionInfo,
+    /// 0.6.6: 12 (SEF/standalone) or 4 (PEF KONTO); the UI uses this instead of a fixed number.
+    pub min_password_len: usize,
 }
 
 pub struct AuthState {
@@ -195,6 +316,7 @@ pub fn read_state(
         clinic_name,
         admin_unlocked,
         session: session_info_from_kind(db, &session_kind)?,
+        min_password_len: min_password_len(),
     })
 }
 
@@ -219,19 +341,19 @@ pub fn setup_v2(
         bail!("emri i klinikes eshte i detyrueshem");
     }
     let admin_password = admin_password.trim();
-    if admin_password.chars().count() < MIN_PASSWORD_LEN {
-        bail!("fjalekalimi i adminit duhet te kete te pakten {MIN_PASSWORD_LEN} karaktere");
+    if admin_password.chars().count() < min_password_len() {
+        bail!("fjalekalimi i adminit duhet te kete te pakten {} karaktere", min_password_len());
     }
     let owner_password = owner_password.trim();
-    if owner_password.chars().count() < MIN_PASSWORD_LEN {
-        bail!("fjalekalimi i pergjithshem duhet te kete te pakten {MIN_PASSWORD_LEN} karaktere");
+    if owner_password.chars().count() < min_password_len() {
+        bail!("fjalekalimi i pergjithshem duhet te kete te pakten {} karaktere", min_password_len());
     }
     let cashier_password = cashier_password
         .map(|x| x.trim().to_string())
         .filter(|x| !x.is_empty());
     if let Some(pw) = cashier_password.as_deref() {
-        if pw.chars().count() < MIN_PASSWORD_LEN {
-            bail!("fjalekalimi i arketares duhet te kete te pakten {MIN_PASSWORD_LEN} karaktere");
+        if pw.chars().count() < min_password_len() {
+            bail!("fjalekalimi i arketares duhet te kete te pakten {} karaktere", min_password_len());
         }
     }
 
@@ -368,8 +490,8 @@ pub fn admin_verify(db: &Db, password: &str) -> anyhow::Result<bool> {
 
 pub fn admin_change_password(db: &Db, new_password: &str) -> anyhow::Result<()> {
     let new_password = new_password.trim();
-    if new_password.chars().count() < MIN_PASSWORD_LEN {
-        bail!("fjalekalimi i ri duhet te kete te pakten {MIN_PASSWORD_LEN} karaktere");
+    if new_password.chars().count() < min_password_len() {
+        bail!("fjalekalimi i ri duhet te kete te pakten {} karaktere", min_password_len());
     }
     let salt = Uuid::new_v4().to_string();
     let hash = hash_password(&salt, new_password);
@@ -584,11 +706,11 @@ fn session_key(kind: &SessionKind) -> Option<String> {
     }
 }
 
-/// Called after a successful login: a password shorter than MIN_PASSWORD_LEN must be changed
+/// Called after a successful login: a password shorter than min_password_len() must be changed
 /// before the session can be used (owner decision: forced change).
 pub fn mark_password_change_if_short(db: &Db, kind: &SessionKind, password: &str) -> anyhow::Result<()> {
     let flag = match session_key(kind) {
-        Some(k) if password.trim().chars().count() < MIN_PASSWORD_LEN => k,
+        Some(k) if password.trim().chars().count() < min_password_len() => k,
         _ => String::new(),
     };
     db.setting_set(KEY_PASSWORD_CHANGE_REQUIRED, &flag)?;
@@ -615,8 +737,8 @@ fn set_owner_password(db: &Db, password: &str) -> anyhow::Result<()> {
 /// forced-change flag for that session.
 pub fn change_own_password(db: &Db, kind: &SessionKind, new_password: &str) -> anyhow::Result<()> {
     let new_password = new_password.trim();
-    if new_password.chars().count() < MIN_PASSWORD_LEN {
-        bail!("fjalekalimi i ri duhet te kete te pakten {MIN_PASSWORD_LEN} karaktere");
+    if new_password.chars().count() < min_password_len() {
+        bail!("fjalekalimi i ri duhet te kete te pakten {} karaktere", min_password_len());
     }
     match kind {
         SessionKind::User { role: UserRole::Owner } => set_owner_password(db, new_password)?,
@@ -704,8 +826,8 @@ pub fn doctor_account_update(
 
     let now = now_iso();
     if let Some(pw) = password.map(|x| x.trim()).filter(|x| !x.is_empty()) {
-        if pw.chars().count() < MIN_PASSWORD_LEN {
-            bail!("fjalekalimi i mjekut duhet te kete te pakten {MIN_PASSWORD_LEN} karaktere");
+        if pw.chars().count() < min_password_len() {
+            bail!("fjalekalimi i mjekut duhet te kete te pakten {} karaktere", min_password_len());
         }
         let salt = Uuid::new_v4().to_string();
         let hash = hash_password(&salt, pw);
@@ -920,5 +1042,93 @@ mod single_login_policy_tests {
         db.setting_set(KEY_SESSION_EXPIRES_AT, &soon).unwrap();
         assert!(matches!(session_get(&db).unwrap(), SessionKind::User { .. }));
         assert_eq!(db.setting_get(KEY_SESSION_EXPIRES_AT).unwrap().unwrap(), soon);
+    }
+}
+
+#[cfg(test)]
+mod card_login_tests {
+    use super::*;
+    use crate::models::{DoctorAccount, DoctorUpsertInput};
+
+    fn configured_db() -> Db {
+        let db = Db::new_in_memory().expect("in-memory database");
+        setup_v2(&db, "Klinika", "vendor-admin-test-123", "owner-chosen-pass", Some("cashier-chosen-pw")).expect("setup");
+        db
+    }
+
+    fn doctor(db: &Db, code: &str) -> String {
+        let d = db
+            .doctors_upsert(DoctorUpsertInput {
+                id: None,
+                code: Some(code.to_string()),
+                name: format!("Dr {code}"),
+                title: None,
+                specialty: None,
+                phone: None,
+                email: None,
+                notes: None,
+            })
+            .expect("doctor");
+        doctor_account_update(db, &d.id, Some("doctor-pass-1234"), false).expect("account");
+        d.id
+    }
+
+    #[test]
+    fn pef_allows_four_character_passwords_sef_keeps_twelve() {
+        assert_eq!(min_password_len_for(true), 4);
+        assert_eq!(min_password_len_for(false), 12);
+    }
+
+    #[test]
+    fn card_hash_normalises_and_rejects_short_codes() {
+        assert_eq!(card_hash(" 0012 3456\r\n"), card_hash("00123456"));
+        assert!(card_hash("123").is_none());
+        assert_ne!(card_hash("00123456"), card_hash("00123457"));
+    }
+
+    #[test]
+    fn cards_log_in_owner_cashier_and_doctor_and_are_unique() {
+        let db = configured_db();
+        let d1 = doctor(&db, "D1");
+        let d2 = doctor(&db, "D2");
+        card_set(&db, "owner", None, Some("OWNER-0001")).unwrap();
+        card_set(&db, "cashier", None, Some("CASH-0002")).unwrap();
+        card_set(&db, "doctor", Some(&d1), Some("4006381333931")).unwrap();
+        assert_eq!(card_lookup(&db, "OWNER-0001").unwrap(), Some(CardMatch::Owner));
+        assert_eq!(card_lookup(&db, "CASH-0002").unwrap(), Some(CardMatch::Cashier));
+        assert_eq!(card_lookup(&db, "4006381333931").unwrap(), Some(CardMatch::Doctor(d1.clone())));
+        assert_eq!(card_lookup(&db, "9999-0000").unwrap(), None);
+        // The same card cannot be given to another account.
+        assert!(card_set(&db, "doctor", Some(&d2), Some("4006381333931")).is_err());
+        assert!(card_set(&db, "cashier", None, Some("OWNER-0001")).is_err());
+        // Re-saving the same card on the same doctor is fine; removing it disables the login.
+        card_set(&db, "doctor", Some(&d1), Some("4006381333931")).unwrap();
+        card_set(&db, "doctor", Some(&d1), None).unwrap();
+        assert_eq!(card_lookup(&db, "4006381333931").unwrap(), None);
+        let st = card_status(&db).unwrap();
+        assert!(st.owner && st.cashier && st.doctors.is_empty());
+    }
+
+    #[test]
+    fn doctor_card_is_in_the_sync_payload_and_survives_older_rows() {
+        let db = configured_db();
+        let d1 = doctor(&db, "D1");
+        card_set(&db, "doctor", Some(&d1), Some("RFID-778899")).unwrap();
+        // A remote row from an older device (no card_hash) must not erase the local card.
+        let old = DoctorAccount {
+            doctor_id: d1.clone(),
+            clinic_id: None,
+            salt: "s".into(),
+            password_hash: "h".into(),
+            is_admin: 0,
+            created_at: now_iso(),
+            updated_at: now_iso(),
+            deleted: 0,
+            card_hash: None,
+        };
+        let json = serde_json::to_value(&old).unwrap();
+        assert!(json.get("card_hash").is_none(), "absent card is not serialised");
+        db.apply_remote_doctor_account(&old).unwrap();
+        assert_eq!(card_lookup(&db, "RFID-778899").unwrap(), Some(CardMatch::Doctor(d1)));
     }
 }

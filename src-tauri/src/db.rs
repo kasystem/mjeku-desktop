@@ -3316,7 +3316,7 @@ impl Db {
         Self::add_column_if_missing(conn, "prescriptions", "number", "TEXT")?;
 
         // doctor_accounts (make syncable)
-        for (col, ddl) in [("clinic_id", "TEXT"), ("deleted", "INTEGER DEFAULT 0")] {
+        for (col, ddl) in [("clinic_id", "TEXT"), ("deleted", "INTEGER DEFAULT 0"), ("card_hash", "TEXT")] {
             Self::add_column_if_missing(conn, "doctor_accounts", col, ddl)?;
         }
 
@@ -6779,6 +6779,10 @@ impl Db {
          deleted=0",
       params![doctor_id, &clinic_id, salt, password_hash, if is_admin { 1 } else { 0 }, now, now],
     )?;
+        let card_hash: Option<String> = tx
+            .query_row("SELECT card_hash FROM doctor_accounts WHERE doctor_id=?1", params![doctor_id], |r| r.get(0))
+            .optional()?
+            .flatten();
         let row = DoctorAccount {
             doctor_id: doctor_id.to_string(),
             clinic_id: Some(clinic_id),
@@ -6788,6 +6792,7 @@ impl Db {
             created_at: now.to_string(),
             updated_at: now.to_string(),
             deleted: 0,
+            card_hash,
         };
         let payload = serde_json::to_string(&row)?;
         Self::queue_replace_pending_tx(
@@ -6812,7 +6817,7 @@ impl Db {
         )?;
         // Queue delete for sync
         let row = tx.query_row(
-            "SELECT doctor_id, clinic_id, salt, password_hash, is_admin, created_at, updated_at, deleted FROM doctor_accounts WHERE doctor_id=?1",
+            "SELECT doctor_id, clinic_id, salt, password_hash, is_admin, created_at, updated_at, deleted, card_hash FROM doctor_accounts WHERE doctor_id=?1",
             params![doctor_id],
             |r| Ok(DoctorAccount {
                 doctor_id: r.get(0)?,
@@ -6823,6 +6828,7 @@ impl Db {
                 created_at: r.get(5)?,
                 updated_at: r.get(6)?,
                 deleted: r.get(7)?,
+                card_hash: r.get(8)?,
             })
         ).optional()?.ok_or_else(|| anyhow!("doctor account not found"))?;
 
@@ -7094,7 +7100,7 @@ impl Db {
         )?;
         // Also soft-delete the account if it exists AND queue for sync
         if let Some(mut row) = tx.query_row(
-            "SELECT doctor_id, clinic_id, salt, password_hash, is_admin, created_at, updated_at, deleted FROM doctor_accounts WHERE doctor_id=?1 AND deleted = 0",
+            "SELECT doctor_id, clinic_id, salt, password_hash, is_admin, created_at, updated_at, deleted, card_hash FROM doctor_accounts WHERE doctor_id=?1 AND deleted = 0",
             params![id],
             |r| Ok(DoctorAccount {
                 doctor_id: r.get(0)?,
@@ -7105,6 +7111,7 @@ impl Db {
                 created_at: r.get(5)?,
                 updated_at: r.get(6)?,
                 deleted: r.get(7)?,
+                card_hash: r.get(8)?,
             })
         ).optional()? {
             tx.execute("UPDATE doctor_accounts SET deleted=1, updated_at=?2 WHERE doctor_id=?1", params![id, now])?;
@@ -9076,9 +9083,10 @@ impl Db {
 
     pub fn apply_remote_doctor_account(&self, row: &DoctorAccount) -> anyhow::Result<()> {
         let conn = self.conn()?;
+        // card_hash: absent in the remote row (older device/server) keeps the local card.
         conn.execute(
-      "INSERT INTO doctor_accounts (doctor_id, clinic_id, salt, password_hash, is_admin, created_at, updated_at, deleted)
-       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+      "INSERT INTO doctor_accounts (doctor_id, clinic_id, salt, password_hash, is_admin, created_at, updated_at, deleted, card_hash)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
        ON CONFLICT(doctor_id) DO UPDATE SET
          clinic_id=excluded.clinic_id,
          salt=excluded.salt,
@@ -9086,7 +9094,8 @@ impl Db {
          is_admin=excluded.is_admin,
          created_at=excluded.created_at,
          updated_at=excluded.updated_at,
-         deleted=excluded.deleted",
+         deleted=excluded.deleted,
+         card_hash=COALESCE(excluded.card_hash, doctor_accounts.card_hash)",
       params![
         row.doctor_id,
         row.clinic_id,
@@ -9095,10 +9104,71 @@ impl Db {
         row.is_admin,
         row.created_at,
         row.updated_at,
-        row.deleted
+        row.deleted,
+        row.card_hash
       ],
     )?;
         Ok(())
+    }
+
+    /// 0.6.6: sets ("<sha256>") or removes ("") the doctor's login card and queues the row for sync.
+    /// The doctor must already have a login (password) account.
+    pub fn doctor_card_set(&self, doctor_id: &str, card_hash: &str) -> anyhow::Result<()> {
+        let now = now_iso();
+        let mut conn = self.conn()?;
+        let tx = conn.transaction()?;
+        let changed = tx.execute(
+            "UPDATE doctor_accounts SET card_hash=?2, updated_at=?3 WHERE doctor_id=?1 AND COALESCE(deleted,0)=0",
+            params![doctor_id, card_hash, now],
+        )?;
+        if changed == 0 {
+            bail!("ky mjek nuk ka login; vendos fillimisht fjalekalimin e mjekut");
+        }
+        let row = tx.query_row(
+            "SELECT doctor_id, clinic_id, salt, password_hash, is_admin, created_at, updated_at, deleted, card_hash FROM doctor_accounts WHERE doctor_id=?1",
+            params![doctor_id],
+            |r| Ok(DoctorAccount {
+                doctor_id: r.get(0)?,
+                clinic_id: r.get(1)?,
+                salt: r.get(2)?,
+                password_hash: r.get(3)?,
+                is_admin: r.get(4)?,
+                created_at: r.get(5)?,
+                updated_at: r.get(6)?,
+                deleted: r.get(7)?,
+                card_hash: r.get(8)?,
+            }),
+        )?;
+        let payload = serde_json::to_string(&row)?;
+        Self::queue_replace_pending_tx(&tx, "doctor_accounts", &row.doctor_id, "upsert", &payload, &now)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// 0.6.6: the active doctor whose card matches, if any.
+    pub fn doctor_id_by_card_hash(&self, card_hash: &str) -> anyhow::Result<Option<String>> {
+        if card_hash.trim().is_empty() {
+            return Ok(None);
+        }
+        let conn = self.conn()?;
+        Ok(conn
+            .query_row(
+                "SELECT a.doctor_id FROM doctor_accounts a JOIN doctors d ON d.id = a.doctor_id
+                 WHERE a.card_hash=?1 AND COALESCE(a.deleted,0)=0 AND COALESCE(d.deleted,0)=0 LIMIT 1",
+                params![card_hash],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?)
+    }
+
+    /// 0.6.6: doctors that have a login card (for the Doctors page).
+    pub fn doctor_ids_with_card(&self) -> anyhow::Result<Vec<String>> {
+        let conn = self.conn()?;
+        let mut st = conn.prepare(
+            "SELECT doctor_id FROM doctor_accounts WHERE COALESCE(card_hash,'')<>'' AND COALESCE(deleted,0)=0",
+        )?;
+        let rows = st.query_map([], |r| r.get::<_, String>(0))?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
     pub fn apply_remote_doctor(&self, row: &Doctor) -> anyhow::Result<()> {
