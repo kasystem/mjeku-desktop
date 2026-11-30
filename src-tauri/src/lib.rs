@@ -5675,8 +5675,12 @@ async fn prescription_export_pdf(
     title: Option<String>,
     content: Option<String>,
     save: Option<bool>,
+    print: Option<bool>,
 ) -> Result<String, String> {
     let session = require_login(&state).await?;
+    // 2026-11-30 (pronari): receta pyet "Printo / Ruaj si PDF" — parazgjedhje Printo, në printerin e recetave
+    // (Cilësimet), me formatin e zgjedhur (A4/A5/80/58). Printimi ruan edhe recetën (numri RC-…).
+    let print = print.unwrap_or(false);
     let visit_id = visit_id
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty());
@@ -5864,6 +5868,22 @@ async fn prescription_export_pdf(
         };
 
         let pdf_bytes = crate::invoice::render_prescription_pdf(&data).map_err(err_string)?;
+
+        #[cfg(all(desktop, target_os = "windows"))]
+        if print {
+            let printer = db
+                .setting_get("prescription_printer_name")
+                .ok()
+                .flatten()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .or_else(|| db.setting_get(SEF_PRINTER_NAME_KEY).ok().flatten().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()))
+                .ok_or_else(|| "Zgjidh printerin e recetave te Cilësimet (Printeri i recetave).".to_string())?;
+            print_pdf_to_windows_printer(&pdf_bytes, &printer).map_err(err_string)?;
+            return Ok(format!("Receta u dërgua në printerin {}.", printer));
+        }
+        #[cfg(not(all(desktop, target_os = "windows")))]
+        let _ = print;
 
         #[cfg(mobile)]
         {

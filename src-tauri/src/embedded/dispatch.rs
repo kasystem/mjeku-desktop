@@ -1259,9 +1259,10 @@ pub async fn dispatch(app: &AppHandle, st: &'static AppState, cmd: &str, args: V
                 #[serde(rename = "title")] title: Option<String>,
                 #[serde(rename = "content")] content: Option<String>,
                 #[serde(rename = "save")] save: Option<bool>,
+                #[serde(rename = "print")] print: Option<bool>,
             }
             let a: A = serde_json::from_value(if args.is_null() { Value::Object(Default::default()) } else { args }).map_err(|e| Value::String(format!("invalid args for prescription_export_pdf: {e}")))?;
-            IntoResp::into_resp(prescription_export_pdf(app.clone(), State(st), a.visit_id, a.kind, a.title, a.content, a.save).await)
+            IntoResp::into_resp(prescription_export_pdf(app.clone(), State(st), a.visit_id, a.kind, a.title, a.content, a.save, a.print).await)
         }
         "prescriptions_list" => {
             #[derive(serde::Deserialize)]
