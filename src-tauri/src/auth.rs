@@ -24,8 +24,9 @@ const KEY_SESSION_EXPIRES_AT: &str = "session_expires_at";
 const SESSION_LIFETIME_HOURS: i64 = 12;
 
 /// Minimum length for every Mjeku password that is set or changed (same rule as PROGRAMERI POS):
-/// 12 (SEF / standalone); 4 when Mjeku runs under PEF KONTO (owner decision 2026-11-29, same as P KONTO).
-pub const SEF_MIN_PASSWORD_LEN: usize = 12;
+/// 2026-11-30 (pronari: "fjalëkalimin lejoje nga 4 shifra/numra"): 4 kudo — SEF, standalone dhe PEF KONTO
+/// (më parë 12 në SEF / standalone, 4 nën PEF KONTO që nga 2026-11-29).
+pub const SEF_MIN_PASSWORD_LEN: usize = 4;
 pub const PEF_MIN_PASSWORD_LEN: usize = 4;
 static HOST_PEF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -1074,9 +1075,9 @@ mod card_login_tests {
     }
 
     #[test]
-    fn pef_allows_four_character_passwords_sef_keeps_twelve() {
+    fn every_host_allows_four_character_passwords() {
         assert_eq!(min_password_len_for(true), 4);
-        assert_eq!(min_password_len_for(false), 12);
+        assert_eq!(min_password_len_for(false), 4);
     }
 
     #[test]
