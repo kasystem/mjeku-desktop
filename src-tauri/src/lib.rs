@@ -3192,6 +3192,25 @@ async fn sales_list(
     state: State<'_, AppState>,
     filters: Option<SalesListFilters>,
 ) -> Result<Vec<Sale>, String> {
+    // 2026-11-30 (pronari): mjeku (jo admin) sheh statistikat e veta — vetëm shitjet e vizitave të tij.
+    let session = require_login(&state).await?;
+    if let SessionKind::Doctor { doctor_id, is_admin: false } = &session {
+        let db = state.db.clone();
+        let did = doctor_id.clone();
+        return tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<Sale>> {
+            let mine: std::collections::HashSet<String> = db
+                .visits_list(Some(VisitsListFilters { doctor_id: Some(did), ..Default::default() }))?
+                .into_iter()
+                .map(|v| v.id)
+                .collect();
+            let mut rows = db.sales_list(filters)?;
+            rows.retain(|s| mine.contains(&s.id));
+            Ok(rows)
+        })
+        .await
+        .map_err(err_string)?
+        .map_err(err_string);
+    }
     let session = require_finance(&state).await?;
     let db = state.db.clone();
     tokio::task::spawn_blocking(move || match session {
