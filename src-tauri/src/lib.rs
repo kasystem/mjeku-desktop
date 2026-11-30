@@ -570,12 +570,18 @@ async fn printers_list() -> Result<Vec<String>, String> {
 
 // 2026-11-30: printimi pa Acrobat/lexues PDF dhe pa dritare konsole. Skripti vizaton PDF-në me
 // Windows.Data.Pdf dhe e dërgon te printeri me letrën e PDF-së (A4/A5). Printerët "Generic / Text Only"
-// (termikë/tekst) refuzohen me mesazh të qartë, sepse nuk mund të printojnë PDF.
+// (termikë 80/58 mm) marrin faqen si imazh ESC/POS (RAW), me logo dhe tekst si te PDF-ja.
 #[cfg(target_os = "windows")]
 const PRINT_PDF_PS1: &str = include_str!("print_pdf.ps1");
 
 #[cfg(target_os = "windows")]
 fn print_pdf_to_windows_printer(pdf_bytes: &[u8], printer_name: &str) -> anyhow::Result<()> {
+    print_pdf_to_windows_printer_dots(pdf_bytes, printer_name, 576)
+}
+
+/// `dots`: gjerësia e kokës termike kur printeri është "Generic / Text Only" (576 = 80 mm, 384 = 58 mm).
+#[cfg(target_os = "windows")]
+fn print_pdf_to_windows_printer_dots(pdf_bytes: &[u8], printer_name: &str, dots: u32) -> anyhow::Result<()> {
     use std::os::windows::process::CommandExt;
     let id = uuid::Uuid::new_v4();
     let dir = std::env::temp_dir();
@@ -592,6 +598,7 @@ fn print_pdf_to_windows_printer(pdf_bytes: &[u8], printer_name: &str) -> anyhow:
         .arg(&ps1_path)
         .arg("-File").arg(&pdf_path)
         .arg("-Printer").arg(&printer)
+        .arg("-Dots").arg(dots.to_string())
         .creation_flags(0x08000000)
         .output();
     let _ = std::fs::remove_file(&pdf_path);
@@ -601,9 +608,6 @@ fn print_pdf_to_windows_printer(pdf_bytes: &[u8], printer_name: &str) -> anyhow:
     match output.status.code() {
         Some(0) => Ok(()),
         Some(3) => anyhow::bail!("Printeri \"{printer}\" nuk u gjet në këtë PC. Zgjidhe sërish te Cilësimet."),
-        Some(4) => anyhow::bail!(
-            "Printeri \"{printer}\" është printer teksti/termik (driver \"Generic / Text Only\"): printon test page, por jo PDF A4/A5. Zgjidh te Cilësimet një printer me driver-in e vet (p.sh. laser A4/A5), ose instalo driver-in e prodhuesit për këtë printer."
-        ),
         Some(5) => anyhow::bail!("PDF-ja nuk u përgatit për printim: {}", err.trim()),
         code => anyhow::bail!("Printimi te \"{printer}\" dështoi (kod {:?}): {}", code, err.trim()),
     }
@@ -5898,7 +5902,7 @@ async fn prescription_export_pdf(
         let data = crate::invoice::PrescriptionPdfData {
             clinic_name,
             logo_png,
-            format,
+            format: format.clone(),
             kind: kind.clone(),
             doc_title: title.clone(),
             number,
@@ -5925,7 +5929,8 @@ async fn prescription_export_pdf(
                 .filter(|s| !s.is_empty())
                 .or_else(|| db.setting_get(SEF_PRINTER_NAME_KEY).ok().flatten().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()))
                 .ok_or_else(|| "Zgjidh printerin e recetave te Cilësimet (Printeri i recetave).".to_string())?;
-            print_pdf_to_windows_printer(&pdf_bytes, &printer).map_err(err_string)?;
+            let dots = if format == "58" { 384 } else { 576 };
+            print_pdf_to_windows_printer_dots(&pdf_bytes, &printer, dots).map_err(err_string)?;
             return Ok(format!("Receta u dërgua në printerin {}.", printer));
         }
         #[cfg(not(all(desktop, target_os = "windows")))]
