@@ -188,6 +188,8 @@ pub const COMMANDS: &[&str] = &[
     "stock_supplier_upsert",
     "stock_supplier_delete",
     "stock_items_list",
+    "normative_get",
+    "normative_set",
     "stock_item_upsert",
     "stock_item_delete",
     "stock_movements_list",
@@ -1507,6 +1509,23 @@ pub async fn dispatch(app: &AppHandle, st: &'static AppState, cmd: &str, args: V
         }
         "stock_items_list" => {
             IntoResp::into_resp(stock_items_list(State(st)).await)
+        }
+        "normative_get" => {
+            #[derive(serde::Deserialize)]
+            struct A {
+                #[serde(rename = "productId")] product_id: String,
+            }
+            let a: A = serde_json::from_value(if args.is_null() { Value::Object(Default::default()) } else { args }).map_err(|e| Value::String(format!("invalid args for normative_get: {e}")))?;
+            IntoResp::into_resp(normative_get(State(st), a.product_id).await)
+        }
+        "normative_set" => {
+            #[derive(serde::Deserialize)]
+            struct A {
+                #[serde(rename = "productId")] product_id: String,
+                #[serde(rename = "lines")] lines: Vec<crate::models::NormativeLine>,
+            }
+            let a: A = serde_json::from_value(if args.is_null() { Value::Object(Default::default()) } else { args }).map_err(|e| Value::String(format!("invalid args for normative_set: {e}")))?;
+            IntoResp::into_resp(normative_set(State(st), a.product_id, a.lines).await)
         }
         "stock_item_upsert" => {
             #[derive(serde::Deserialize)]

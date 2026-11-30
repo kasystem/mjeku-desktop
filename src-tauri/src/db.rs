@@ -348,6 +348,16 @@ CREATE TABLE IF NOT EXISTS stock_movements (
   updated_at TEXT
 );
 
+-- 2026-11-30 (pronari): normativa caktohet aty për aty te produkti; shitja s'bllokohet kur mungon.
+CREATE TABLE IF NOT EXISTS stock_normative_lines (
+  id TEXT PRIMARY KEY,
+  product_id TEXT NOT NULL,
+  component_id TEXT NOT NULL,
+  quantity REAL NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_stock_normative_product ON stock_normative_lines(product_id);
+
 CREATE TABLE IF NOT EXISTS sale_items (
   id TEXT PRIMARY KEY,
   sale_id TEXT NOT NULL,
@@ -9610,6 +9620,39 @@ impl Db {
         Ok(())
     }
 
+    /// 2026-11-30: normativa e një produkti (përbërësi, sasia për 1 njësi të shitur).
+    pub fn normative_get(&self, product_id: &str) -> anyhow::Result<Vec<crate::models::NormativeLine>> {
+        let conn = self.conn()?;
+        let mut st = conn.prepare(
+            "SELECT n.component_id, COALESCE(i.name,''), COALESCE(i.unit,''), n.quantity FROM stock_normative_lines n
+             LEFT JOIN stock_items i ON i.id = n.component_id WHERE n.product_id=?1 ORDER BY i.name",
+        )?;
+        let rows = st.query_map([product_id], |r| Ok(crate::models::NormativeLine {
+            component_id: r.get(0)?, component_name: r.get(1)?, unit: r.get(2)?, quantity: r.get(3)?,
+        }))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub fn normative_set(&self, product_id: &str, lines: &[crate::models::NormativeLine]) -> anyhow::Result<()> {
+        let pid = product_id.trim();
+        if pid.is_empty() { bail!("produkti mungon"); }
+        let mut conn = self.conn()?;
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM stock_normative_lines WHERE product_id=?1", [pid])?;
+        let now = crate::util::now_iso();
+        for l in lines {
+            let cid = l.component_id.trim();
+            if cid.is_empty() || l.quantity <= 0.0 { continue; }
+            if cid == pid { bail!("Produkti s'mund të jetë përbërës i vetvetes."); }
+            tx.execute(
+                "INSERT INTO stock_normative_lines (id, product_id, component_id, quantity, updated_at) VALUES (?1,?2,?3,?4,?5)",
+                rusqlite::params![Uuid::new_v4().to_string(), pid, cid, l.quantity, now],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn stock_items_list(&self) -> anyhow::Result<Vec<crate::models::StockItem>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
@@ -10396,8 +10439,38 @@ impl Db {
                         [ref_id],
                         |r| r.get(0),
                     )?;
+                    // 2026-11-30 (pronari): "mos blloko shitjen nëse s'ka normativë". Me normativë zbriten përbërësit;
+                    // pa normativë shitja ruhet pa lëvizje stoku (si te PROGRAMERI POS: në pritje të normativës).
                     if stock_kind == "raw" || stock_kind == "sale" {
-                        bail!("Produkti '{0}' kërkon normativë prodhimi dhe nuk mund të shitet drejtpërdrejt nga shitjet e Mjekut.", item.title);
+                        let parts: Vec<(String, f64)> = {
+                            let mut st = tx.prepare("SELECT component_id, quantity FROM stock_normative_lines WHERE product_id=?1")?;
+                            let rows = st.query_map([ref_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?)))?;
+                            rows.collect::<Result<_, _>>()?
+                        };
+                        for (component_id, per_unit) in parts {
+                            let qty = per_unit * item.qty;
+                            if qty <= 0.0 { continue; }
+                            let movement_id = Uuid::new_v4().to_string();
+                            tx.execute(
+                                "INSERT INTO stock_movements (id,item_id,movement_type,quantity,price_per_unit,notes,date,created_at,updated_at)
+                                 VALUES (?1,?2,'out',?3,NULL,?4,?5,?6,?6)",
+                                rusqlite::params![movement_id, component_id, qty, format!("Normativë: {}", item.title), date, now],
+                            )?;
+                            let movement = crate::models::StockMovement {
+                                id: movement_id,
+                                item_id: component_id.clone(),
+                                movement_type: "out".to_string(),
+                                quantity: qty,
+                                price_per_unit: None,
+                                notes: Some(format!("Normativë: {}", item.title)),
+                                date: date.clone(),
+                                created_at: now.clone(),
+                                updated_at: now.clone(),
+                                deleted: 0,
+                            };
+                            Self::queue_replace_pending_tx(&tx, "stock_movements", &movement.id, "upsert", &serde_json::to_string(&movement)?, &movement.updated_at)?;
+                        }
+                        continue;
                     }
                     if stock_kind == "service" {
                         bail!("Shërbimi pa stok duhet të ruhet si rresht shërbimi, jo si produkt.");

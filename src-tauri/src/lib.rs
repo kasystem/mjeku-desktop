@@ -2840,7 +2840,8 @@ async fn settings_set(
     if owner_managed {
         let _ = require_owner(&state).await?;
     }
-    if CENTRAL_BUSINESS_SETTING_KEYS.contains(&k.as_str()) {
+    // 2026-11-30 (pronari): xhirollogaria shtohet edhe nga Mjeku (si te Kontabiliteti i POS-it); vetëm pronari.
+    if CENTRAL_BUSINESS_SETTING_KEYS.contains(&k.as_str()) && k != "clinic_bank_account" {
         return Err("Të dhënat e biznesit dhe statusin e TVSH-së caktoji në AdminPanel të PROGRAMERI POS; Mjeku i merr nga konfigurimi qendror dhe nuk lejon shënim manual.".to_string());
     }
 
@@ -4461,6 +4462,7 @@ async fn visit_export_pdf(
         let total: f64 = lines.iter().map(|x| x.qty * x.unit_price).sum();
 
         let data = crate::invoice::VisitPdfData {
+            page_format: db.setting_get("raport_print_format").ok().flatten().map(|v| v.trim().to_lowercase()).unwrap_or_else(|| "a4".to_string()),
             clinic_name,
             header_png,
             logo_png,
@@ -6173,6 +6175,34 @@ async fn stock_supplier_delete(
 }
 
 #[cfg_attr(not(feature = "embedded"), tauri::command)]
+async fn normative_get(
+    state: State<'_, AppState>,
+    product_id: String,
+) -> Result<Vec<crate::models::NormativeLine>, String> {
+    let _ = require_login(&state).await?;
+    let db = state.db.clone();
+    tokio::task::spawn_blocking(move || db.normative_get(&product_id))
+        .await
+        .map_err(err_string)?
+        .map_err(err_string)
+}
+
+/// 2026-11-30 (pronari): "lejo caktim normative aty për aty" — vetëm pronari/admini.
+#[cfg_attr(not(feature = "embedded"), tauri::command)]
+async fn normative_set(
+    state: State<'_, AppState>,
+    product_id: String,
+    lines: Vec<crate::models::NormativeLine>,
+) -> Result<(), String> {
+    let _ = require_owner(&state).await?;
+    let db = state.db.clone();
+    tokio::task::spawn_blocking(move || db.normative_set(&product_id, &lines))
+        .await
+        .map_err(err_string)?
+        .map_err(err_string)
+}
+
+#[cfg_attr(not(feature = "embedded"), tauri::command)]
 async fn stock_items_list(
     state: State<'_, AppState>,
 ) -> Result<Vec<crate::models::StockItem>, String> {
@@ -7180,6 +7210,8 @@ pub fn run() {
             stock_supplier_upsert,
             stock_supplier_delete,
             stock_items_list,
+            normative_get,
+            normative_set,
             stock_item_upsert,
             stock_item_delete,
             stock_movements_list,

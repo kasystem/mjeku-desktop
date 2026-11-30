@@ -377,27 +377,27 @@ const UNIT_CODES: &[CatalogEntry] = &[
 const STOCK_KINDS: &[CatalogEntry] = &[
     CatalogEntry {
         code: "unknown",
-        label: "Pa caktuar (unknown)",
+        label: "Pa caktuar",
     },
     CatalogEntry {
         code: "service",
-        label: "Shërbim pa stok (service)",
+        label: "Shërbim pa stok",
     },
     CatalogEntry {
         code: "raw",
-        label: "Lëndë e parë (raw)",
+        label: "Lëndë e parë",
     },
     CatalogEntry {
         code: "sale",
-        label: "Produkt për shitje/prodhim (sale)",
+        label: "Produkt për shitje (me normativë)",
     },
     CatalogEntry {
         code: "resale",
-        label: "Produkt për rishitje (resale)",
+        label: "Mall për rishitje",
     },
     CatalogEntry {
         code: "both",
-        label: "Lëndë e parë dhe mall (both)",
+        label: "Lëndë e parë dhe mall",
     },
 ];
 

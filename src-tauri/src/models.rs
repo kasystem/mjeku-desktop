@@ -803,3 +803,14 @@ pub struct LabInboxItem {
     pub status: String, // unmatched | assigned
     pub received_at: String,
 }
+
+/// 2026-11-30: një rresht i normativës së produktit (përbërësi dhe sasia për 1 njësi të shitur).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct NormativeLine {
+    pub component_id: String,
+    #[serde(default)]
+    pub component_name: String,
+    #[serde(default)]
+    pub unit: String,
+    pub quantity: f64,
+}

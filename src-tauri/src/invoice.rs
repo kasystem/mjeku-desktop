@@ -43,6 +43,8 @@ pub struct InvoicePdfData {
 
 #[derive(Debug, Clone)]
 pub struct VisitPdfData {
+    /// 2026-11-30 (pronari): "Raport mjekësor bëje A5 të lejuar" — "a5" e zvogëlon faqen A4 në A5 (e njëjta proporcion).
+    pub page_format: String,
     pub clinic_name: String,
     pub header_png: Option<Vec<u8>>,
     pub logo_png: Option<Vec<u8>>,
@@ -883,7 +885,12 @@ pub fn render_invoice_pdf(data: &InvoicePdfData) -> anyhow::Result<Vec<u8>> {
 // ─── Visit PDF ────────────────────────────────────────────────────────────────
 
 pub fn render_visit_pdf(data: &VisitPdfData) -> anyhow::Result<Vec<u8>> {
-    let (doc, page1, layer1) = PdfDocument::new("Vizite", Mm(PAGE_W), Mm(PAGE_H), "Layer 1");
+    let a5 = data.page_format.trim().eq_ignore_ascii_case("a5");
+    let (doc, page1, layer1) = if a5 {
+        PdfDocument::new("Vizite", Mm(148.0), Mm(210.0), "Layer 1")
+    } else {
+        PdfDocument::new("Vizite", Mm(PAGE_W), Mm(PAGE_H), "Layer 1")
+    };
     let font = doc
         .add_builtin_font(BuiltinFont::Helvetica)
         .context("font")?;
@@ -893,6 +900,10 @@ pub fn render_visit_pdf(data: &VisitPdfData) -> anyhow::Result<Vec<u8>> {
 
     let mut page = page1;
     let mut layer = doc.get_page(page).get_layer(layer1);
+    if a5 {
+        // A4 → A5: e gjithë faqja zvogëlohet njëlloj (148/210), pa ndryshuar paraqitjen.
+        layer.set_ctm(printpdf::CurTransMat::Scale(148.0 / 210.0, 148.0 / 210.0));
+    }
 
     let date_str = fmt_date(opt(&data.date));
     let time_str = opt(&data.visit_time).to_string();
@@ -1739,6 +1750,7 @@ mod tests {
     #[test]
     fn generate_sample_visit_pdf() {
         let data = VisitPdfData {
+            page_format: "a4".to_string(),
             clinic_name: "Klinika Dentare Smile".to_string(),
             header_png: None,
             logo_png: None,
