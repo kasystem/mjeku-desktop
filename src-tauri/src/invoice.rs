@@ -958,6 +958,80 @@ fn vline(layer: &PdfLayerReference, x: f32, y1: f32, y2: f32, thickness: f32, co
     layer.restore_graphics_state();
 }
 
+/// Dy ngjyrat kryesore të logos (të errësuara aq sa teksti të lexohet në të bardhë). Pa logo ngjyrash: e gjelbra e Mjekut.
+fn brand_colors(png: Option<&[u8]>) -> ([f32; 3], [f32; 3]) {
+    let fallback = ([0.08, 0.25, 0.17], [0.40, 0.55, 0.48]);
+    let Some(img) = png.and_then(|b| printpdf::image_crate::load_from_memory(b).ok()) else { return fallback };
+    let img = img.to_rgba8();
+    let step = ((img.width() as usize * img.height() as usize) / 40_000).max(1);
+    // 12 kova sipas nuancës; e bardha, e zeza dhe e hirta nuk numërohen.
+    let mut sum = [[0.0f64; 4]; 12];
+    for px in img.pixels().step_by(step) {
+        let [r, g, b, a] = px.0;
+        if a < 128 {
+            continue;
+        }
+        let (r, g, b) = (r as f64 / 255.0, g as f64 / 255.0, b as f64 / 255.0);
+        let (max, min) = (r.max(g).max(b), r.min(g).min(b));
+        let d = max - min;
+        if max < 0.2 || d / max < 0.35 {
+            continue;
+        }
+        let h = if max == r { ((g - b) / d).rem_euclid(6.0) } else if max == g { (b - r) / d + 2.0 } else { (r - g) / d + 4.0 };
+        let k = (((h * 2.0) + 0.5) as usize) % 12;
+        for (i, v) in [r, g, b, 1.0].iter().enumerate() {
+            sum[k][i] += v;
+        }
+    }
+    let mut order: Vec<usize> = (0..12).filter(|&k| sum[k][3] > 0.0).collect();
+    order.sort_by(|&a, &b| sum[b][3].total_cmp(&sum[a][3]));
+    let Some(&first) = order.first() else { return fallback };
+    let total: f64 = sum.iter().map(|x| x[3]).sum();
+    let pick = |k: usize| -> [f32; 3] {
+        let mut rgb = [0, 1, 2].map(|i| (sum[k][i] / sum[k][3]) as f32);
+        let lum = |c: &[f32; 3]| 0.2126 * c[0].powf(2.2) + 0.7152 * c[1].powf(2.2) + 0.0722 * c[2].powf(2.2);
+        while lum(&rgb) > 0.16 {
+            rgb = rgb.map(|v| v * 0.95);
+        }
+        rgb
+    };
+    let second = order.iter().skip(1).copied().find(|&k| sum[k][3] > total * 0.1 && (k as i32 - first as i32).rem_euclid(12).min((first as i32 - k as i32).rem_euclid(12)) > 1);
+    // E kuqja mbetet theks: titujt marrin ngjyrën tjetër, që alergjia të dallohet.
+    let (a, b) = (pick(first), second.map(pick).unwrap_or(pick(first)));
+    let red = |c: &[f32; 3]| c[0] > c[1] * 1.8 && c[0] > c[2] * 1.8;
+    if red(&a) && second.is_some() { (b, a) } else { (a, b) }
+}
+
+fn rgb(c: [f32; 3]) -> Color {
+    Color::Rgb(Rgb::new(c[0], c[1], c[2], None))
+}
+
+fn tint(c: [f32; 3], k: f32) -> Color {
+    rgb(c.map(|v| 1.0 - (1.0 - v) * k))
+}
+
+/// PNG me sfond të tejdukshëm → sfond i bardhë (përndryshe del i zi në disa printerë).
+fn flatten_png(bytes: &[u8]) -> Vec<u8> {
+    let Ok(img) = printpdf::image_crate::load_from_memory(bytes) else { return bytes.to_vec() };
+    if !img.color().has_alpha() {
+        return bytes.to_vec();
+    }
+    let mut img = img.to_rgba8();
+    for px in img.pixels_mut() {
+        let a = px.0[3] as u32;
+        for i in 0..3 {
+            px.0[i] = ((px.0[i] as u32 * a + 255 * (255 - a)) / 255) as u8;
+        }
+        px.0[3] = 255;
+    }
+    let rgb = printpdf::image_crate::DynamicImage::ImageRgba8(img).to_rgb8();
+    let mut out = Cursor::new(Vec::new());
+    match printpdf::image_crate::DynamicImage::ImageRgb8(rgb).write_to(&mut out, printpdf::image_crate::ImageFormat::Png) {
+        Ok(()) => out.into_inner(),
+        Err(_) => bytes.to_vec(),
+    }
+}
+
 fn with_unit(v: &Option<String>, u: &Option<String>) -> String {
     match (opt(v), opt(u)) {
         ("", _) => String::new(),
@@ -983,13 +1057,19 @@ pub fn render_visit_pdf(data: &VisitPdfData) -> anyhow::Result<Vec<u8>> {
     };
     scale(&layer);
     const BOTTOM: f32 = 30.0;
+    let logo = data.logo_png.as_deref().map(flatten_png);
+    let header = data.header_png.as_deref().map(flatten_png);
+    let (c1, c2) = brand_colors(logo.as_deref().or(header.as_deref()));
     let footer = |l: &PdfLayerReference| {
-        hline(l, ML, CR, 20.0, 0.5, c_gray_mid());
-        txt_l(l, &font, ML, 22.5, &clamp_text(&data.contact.phone, 50), 8.5);
-        txt_l(l, &font, ML, 15.0, &clamp_text(&data.contact.address, 60), 8.5);
-        for (y, t) in [(22.5, &data.contact.business_no), (15.0, &data.contact.email)] {
-            txt_l(l, &font, ML + CW * 0.62, y, &clamp_text(t, 40), 8.5);
-        }
+        fill_rect(l, ML, 19.0, CW * 0.7, 0.9, rgb(c1));
+        fill_rect(l, ML + CW * 0.7, 19.0, CW * 0.3, 0.9, rgb(c2));
+        let parts = [&data.contact.phone, &data.contact.address, &data.contact.email]
+            .iter()
+            .map(|x| x.trim())
+            .filter(|x| !x.is_empty())
+            .collect::<Vec<_>>()
+            .join("   |   ");
+        ctxt_l(l, &font, ML, 13.5, &clamp_text(&parts, 100), 8.5, c_gray_text());
     };
     let turn = |layer: &mut PdfLayerReference, y: &mut f32, needed: f32| {
         if *y - needed < BOTTOM {
@@ -1002,25 +1082,42 @@ pub fn render_visit_pdf(data: &VisitPdfData) -> anyhow::Result<Vec<u8>> {
     };
     footer(&layer);
 
-    // ── Koka ───────────────────────────────────────────────────────────────
+    // ── Koka: logoja majtas, klinika djathtas ──────────────────────────────
     let mut y = PAGE_H - 12.0;
-    if let Some(bytes) = &data.header_png {
+    if let Some(bytes) = &header {
         place_png(&layer, bytes, ML, y - 40.0, CW, 40.0);
-        y -= 47.0;
+        y -= 44.0;
     } else {
-        if let Some(bytes) = &data.logo_png {
-            place_png(&layer, bytes, ML, y - 26.0, CW, 26.0);
-            y -= 33.0;
-        } else {
-            y -= 6.0;
+        let logo_w = if logo.is_some() { 66.0 } else { 0.0 };
+        if let Some(bytes) = &logo {
+            place_png(&layer, bytes, ML, y - 30.0, logo_w, 30.0);
         }
-        let sz = 17.0;
-        let x = ML + ((CW - text_w(&data.clinic_name, sz)) / 2.0).max(0.0);
-        txt_l(&layer, &font_b, x, y, &data.clinic_name, sz);
-        y -= 5.0;
+        let tx = ML + if logo.is_some() { logo_w + 8.0 } else { 0.0 };
+        let mut ty = y - 8.0;
+        for line in wrap_text(&data.clinic_name, CR - tx, 16.0).iter().take(2) {
+            ctxt_l(&layer, &font_b, tx, ty, line, 16.0, rgb(c1));
+            ty -= 7.0;
+        }
+        let nui = if data.contact.business_no.is_empty() { String::new() } else { format!("NUI {}", data.contact.business_no) };
+        for line in [&data.contact.address, &data.contact.phone, &nui] {
+            if !line.is_empty() {
+                ctxt_l(&layer, &font, tx, ty, &clamp_text(line, 60), 9.0, c_gray_text());
+                ty -= 4.8;
+            }
+        }
+        y = if logo.is_some() { (y - 32.0).min(ty) } else { ty - 1.0 };
     }
-    hline(&layer, ML, CR, y, 0.8, c_gray_mid());
-    y -= 7.0;
+    fill_rect(&layer, ML, y, CW * 0.7, 1.4, rgb(c1));
+    fill_rect(&layer, ML + CW * 0.7, y, CW * 0.3, 1.4, rgb(c2));
+    y -= 10.0;
+    let title = "RAPORT SPECIALISTIK";
+    ctxt_l(&layer, &font_b, ML, y, title, 14.0, rgb(c1));
+    let proto = opt(&data.protocol_no);
+    if !proto.is_empty() {
+        let t = format!("Nr. i protokollit: {proto}");
+        txt_l(&layer, &font_b, CR - text_w(&t, 10.0), y, &t, 10.0);
+    }
+    y -= 10.0;
 
     // ── Pacienti ───────────────────────────────────────────────────────────
     let mid = ML + CW * 0.58;
@@ -1038,15 +1135,12 @@ pub fn render_visit_pdf(data: &VisitPdfData) -> anyhow::Result<Vec<u8>> {
             t => format!("{d}  {t}"),
         }
     };
-    let mut right: Vec<(&str, String)> = vec![
+    let right: Vec<(&str, String)> = vec![
         ("Data e vizites", date),
         ("Gjinia", opt(&data.client_gender).to_string()),
         ("Telefoni", opt(&data.client_phone).to_string()),
         ("ID", opt(&data.client_code).to_string()),
     ];
-    if !opt(&data.protocol_no).is_empty() {
-        right.push(("Nr. i protokollit", opt(&data.protocol_no).to_string()));
-    }
     let mut left: Vec<(&str, String)> = vec![("Emri dhe mbiemri", data.client_name.clone())];
     if !opt(&data.client_personal_no).is_empty() {
         left.push(("Numri personal", opt(&data.client_personal_no).to_string()));
@@ -1061,7 +1155,7 @@ pub fn render_visit_pdf(data: &VisitPdfData) -> anyhow::Result<Vec<u8>> {
         for (label, value) in rows {
             let label = format!("{label}:");
             let lw = text_w(&label, 9.5) + 2.5;
-            txt_l(&layer, &font_b, x, yy, &label, 9.5);
+            ctxt_l(&layer, &font_b, x, yy, &label, 9.5, rgb(c1));
             for (i, t) in wrap_text(value, width - lw, 9.5).iter().enumerate() {
                 if i > 0 {
                     yy -= 4.5;
@@ -1075,8 +1169,7 @@ pub fn render_visit_pdf(data: &VisitPdfData) -> anyhow::Result<Vec<u8>> {
     let ly = put(ML, mid - ML - 4.0, &left);
     let ry = put(mid, CR - mid, &right);
     y = ly.min(ry) + 2.0;
-    hline(&layer, ML, CR, y, 0.8, c_gray_mid());
-    y -= 5.0;
+    y -= 1.0;
 
     // ── Parametrat: tabela gjithmonë e plotë; teksti i gjatë thyhet brenda kutisë ──
     let bp = match (opt(&data.blood_pressure_systolic), opt(&data.blood_pressure_diastolic)) {
@@ -1126,6 +1219,7 @@ pub fn render_visit_pdf(data: &VisitPdfData) -> anyhow::Result<Vec<u8>> {
         let n = cells.iter().map(|x| x.len()).max().unwrap_or(1).max(1);
         let h = n as f32 * 4.2 + 2.2;
         turn(&mut layer, &mut y, h);
+        fill_rect(&layer, ML, y - h, CW, h, tint(c1, 0.07));
         hline(&layer, ML, CR, y, 0.5, c_gray_mid());
         hline(&layer, ML, CR, y - h, 0.5, c_gray_mid());
         for i in 0..4 {
@@ -1133,15 +1227,17 @@ pub fn render_visit_pdf(data: &VisitPdfData) -> anyhow::Result<Vec<u8>> {
         }
         for (i, lines) in cells.iter().enumerate() {
             let alert = row[i].0 == "Alergjia" && !row[i].1.is_empty();
+            if alert {
+                fill_rect(&layer, ML + cw3 * i as f32 + 0.3, y - h + 0.3, cw3 - 0.6, h - 0.6, rgb([1.0, 0.88, 0.87]));
+            }
             for (j, t) in lines.iter().enumerate() {
-                txt_l(
-                    &layer,
-                    if alert { &font_b } else { &font },
-                    ML + cw3 * i as f32 + 2.0,
-                    y - 4.4 - j as f32 * 4.2,
-                    t,
-                    8.5,
-                );
+                let x = ML + cw3 * i as f32 + 2.0;
+                let yy = y - 4.4 - j as f32 * 4.2;
+                if alert {
+                    ctxt_l(&layer, &font_b, x, yy, t, 8.5, rgb([0.70, 0.05, 0.05]));
+                } else {
+                    txt_l(&layer, &font, x, yy, t, 8.5);
+                }
             }
         }
         y -= h;
@@ -1149,10 +1245,6 @@ pub fn render_visit_pdf(data: &VisitPdfData) -> anyhow::Result<Vec<u8>> {
     y -= 9.0;
 
     // ── Titulli + seksionet ────────────────────────────────────────────────
-    turn(&mut layer, &mut y, 18.0);
-    let title = "RAPORT SPECIALISTIK";
-    txt_l(&layer, &font_b, ML + (CW - text_w(title, 12.0)) / 2.0, y, title, 12.0);
-    y -= 9.0;
     let mut sections: Vec<(&str, &str)> = vec![
         ("Ankesat", opt(&data.complaints)),
         ("Ekzaminimet", opt(&data.examinations)),
@@ -1179,7 +1271,7 @@ pub fn render_visit_pdf(data: &VisitPdfData) -> anyhow::Result<Vec<u8>> {
         turn(&mut layer, &mut y, (labels.len().max(2) as f32) * 5.0);
         let start = y;
         for (i, t) in labels.iter().enumerate() {
-            ctxt_l(&layer, &font_b, lx, start - i as f32 * 5.0, t, 10.0, c_gray_text());
+            ctxt_l(&layer, &font_b, lx, start - i as f32 * 5.0, t, 10.0, rgb(c1));
         }
         for t in &lines {
             turn(&mut layer, &mut y, 5.0);
@@ -1189,7 +1281,8 @@ pub fn render_visit_pdf(data: &VisitPdfData) -> anyhow::Result<Vec<u8>> {
         if lines.len() < labels.len() {
             y = start - labels.len() as f32 * 5.0;
         }
-        y -= 3.0;
+        hline(&layer, ML, CR, y + 1.6, 0.3, c_gray_light());
+        y -= 4.0;
     }
 
     // ── Procedurat (kur ka) ────────────────────────────────────────────────
@@ -1787,7 +1880,8 @@ mod tests {
         if let Ok(dir) = std::env::var("MJEKU_PDF_DIR") {
             std::fs::write(format!("{dir}/raport.pdf"), &pdf).unwrap();
             let mut demo = data.clone();
-            demo.clinic_name = "Poliklinika Shembull".into();
+            demo.clinic_name = std::env::var("MJEKU_PDF_CLINIC").unwrap_or_else(|_| "Poliklinika Shembull".into());
+            demo.logo_png = std::env::var("MJEKU_PDF_LOGO").ok().and_then(|p| std::fs::read(p).ok());
             demo.lines.clear();
             demo.client_name = "Arta Shembull".into();
             demo.ekg = Some("Ritëm sinusal".into());
@@ -1808,6 +1902,7 @@ mod tests {
                 let mut x = rc.clone();
                 x.format = f.into();
                 x.clinic_name = demo.clinic_name.clone();
+                x.logo_png = demo.logo_png.clone();
                 x.client_name = Some(demo.client_name.clone());
                 x.client_dob = demo.client_dob.clone();
                 x.client_gender = Some("F".into());
@@ -1863,17 +1958,6 @@ pub struct PrescriptionPdfData {
     pub content: Option<String>, // rreshtat e recetes / teksti i udhezimit; bosh => vija
 }
 
-// Ngjyra te ngrohta per recetat.
-fn c_warm() -> Color {
-    Color::Rgb(Rgb::new(0.72, 0.45, 0.20, None))
-} // amber i thelle
-fn c_warm_pale() -> Color {
-    Color::Rgb(Rgb::new(0.99, 0.96, 0.90, None))
-} // krem
-fn c_warm_line() -> Color {
-    Color::Rgb(Rgb::new(0.85, 0.65, 0.35, None))
-} // amber i lehte
-
 fn center_x(page_w: f32, text: &str, sz: f32) -> f32 {
     // Perafrim i gjeresise per Helvetica (~0.5 em per karakter).
     let w = text.chars().count() as f32 * sz * 0.176;
@@ -1905,26 +1989,40 @@ pub fn render_prescription_pdf(data: &PrescriptionPdfData) -> anyhow::Result<Vec
 
     let mut y = ph - (if is_thermal { 6.0 } else { 12.0 });
 
-    // ── Koka e ngrohte: logo ne qender + emri i biznesit ──────────────────
-    if let Some(lb) = &data.logo_png {
-        let logo_h: f32 = if is_thermal { 14.0 } else { 22.0 };
-        place_png(&layer, lb, ml, y - logo_h, cw, logo_h);
-        y -= logo_h + 3.0;
+    // ── Koka: si te raporti (A4/A5); në letër të ngushtë logoja në mes ─────
+    let logo = data.logo_png.as_deref().map(flatten_png);
+    let (c1, c2) = if is_thermal { ([0.0; 3], [0.0; 3]) } else { brand_colors(logo.as_deref()) };
+    let name_sz = if is_thermal { 10.0 } else { 14.0 };
+    if is_thermal {
+        if let Some(lb) = &logo {
+            place_png(&layer, lb, ml, y - 14.0, cw, 14.0);
+            y -= 18.0;
+        }
+        let x = ((pw - text_w(&data.clinic_name, name_sz) * 0.95) / 2.0).max(ml);
+        txt_l(&layer, &font_b, x, y, &data.clinic_name, name_sz);
+        y -= lh;
+    } else {
+        let logo_w = if logo.is_some() { cw * 0.36 } else { 0.0 };
+        if let Some(lb) = &logo {
+            place_png(&layer, lb, ml, y - 22.0, logo_w, 22.0);
+        }
+        let tx = ml + if logo.is_some() { logo_w + 6.0 } else { 0.0 };
+        let mut ty = y - 6.0;
+        for line in wrap_text(&data.clinic_name, cr - tx, name_sz).iter().take(2) {
+            ctxt_l(&layer, &font_b, tx, ty, line, name_sz, rgb(c1));
+            ty -= 6.0;
+        }
+        for line in [&data.contact.address, &data.contact.phone] {
+            if !line.is_empty() {
+                ctxt_l(&layer, &font, tx, ty, &clamp_text(line, 48), 8.5, c_gray_text());
+                ty -= 4.5;
+            }
+        }
+        y = if logo.is_some() { (y - 24.0).min(ty) } else { ty };
     }
-    let name_sz = if is_thermal { 10.0 } else { 15.0 };
-    ctxt_l(
-        &layer,
-        &font_b,
-        center_x(pw, &data.clinic_name, name_sz),
-        y,
-        &data.clinic_name,
-        name_sz,
-        c_navy_text(),
-    );
-    y -= lh + 1.0;
-    hline(&layer, ml, cr, y, 1.4, c_warm());
-    hline(&layer, ml, cr, y - 1.2, 0.5, c_warm_line());
-    y -= lh + 1.5;
+    fill_rect(&layer, ml, y, cw * 0.7, 1.2, rgb(c1));
+    fill_rect(&layer, ml + cw * 0.7, y, cw * 0.3, 1.2, rgb(c2));
+    y -= lh + 2.5;
 
     // Titulli i dokumentit.
     let title_text = if data.kind == "udhezim" {
@@ -1944,7 +2042,7 @@ pub fn render_prescription_pdf(data: &PrescriptionPdfData) -> anyhow::Result<Vec
         y,
         &title_text,
         t_sz,
-        c_warm(),
+        rgb(c1),
     );
     y -= lh;
     let date_line = match data.number.as_deref().map(str::trim).filter(|x| !x.is_empty()) {
@@ -2042,7 +2140,11 @@ pub fn render_prescription_pdf(data: &PrescriptionPdfData) -> anyhow::Result<Vec
             continue;
         }
         for t in wrap_text(value, cw - lw, base_sz) {
-            txt_l(&layer, if bold { &font_b } else { &font }, ml + lw, y, &t, base_sz);
+            if bold && !is_thermal {
+                ctxt_l(&layer, &font_b, ml + lw, y, &t, base_sz, rgb([0.70, 0.05, 0.05]));
+            } else {
+                txt_l(&layer, if bold { &font_b } else { &font }, ml + lw, y, &t, base_sz);
+            }
             y -= lh - 0.8;
         }
         y -= 0.8;
@@ -2058,7 +2160,7 @@ pub fn render_prescription_pdf(data: &PrescriptionPdfData) -> anyhow::Result<Vec
             y,
             "Rp./",
             if is_thermal { 11.0 } else { 15.0 },
-            c_navy_text(),
+            rgb(c1),
         );
         y -= lh + 2.5;
     }
@@ -2070,7 +2172,7 @@ pub fn render_prescription_pdf(data: &PrescriptionPdfData) -> anyhow::Result<Vec
         let n = if is_thermal { 10 } else { 9 };
         for i in 0..n {
             if i % 2 == 0 && !is_thermal {
-                fill_rect(&layer, ml, y - row_h + 2.0, cw, row_h, c_warm_pale());
+                fill_rect(&layer, ml, y - row_h + 2.0, cw, row_h, if is_thermal { c_white() } else { tint(c1, 0.07) });
             }
             hline(&layer, ml + 2.0, cr - 2.0, y - row_h + 3.0, 0.4, c_label());
             y -= row_h;
@@ -2095,10 +2197,10 @@ pub fn render_prescription_pdf(data: &PrescriptionPdfData) -> anyhow::Result<Vec
                     y = ph - 16.0;
                 }
                 if i % 2 == 0 {
-                    fill_rect(&layer, ml, y - step - 1.6, cw, step + 0.1, c_warm_pale());
+                    fill_rect(&layer, ml, y - step - 1.6, cw, step + 0.1, if is_thermal { c_white() } else { tint(c1, 0.07) });
                 }
                 if recipe && j == 0 {
-                    ctxt_l(&layer, &font_b, ml + 1.5, y - step, &format!("{}.", i + 1), base_sz - 1.0, c_warm());
+                    ctxt_l(&layer, &font_b, ml + 1.5, y - step, &format!("{}.", i + 1), base_sz - 1.0, rgb(c1));
                 }
                 txt_l(&layer, &font, tx, y - step, t, sz);
                 y -= step;
@@ -2131,7 +2233,7 @@ pub fn render_prescription_pdf(data: &PrescriptionPdfData) -> anyhow::Result<Vec
         sig_y + lh + 1.0,
         &name_line,
         base_sz,
-        c_navy_text(),
+        rgb(c1),
     );
     hline(&layer, sx, sx + sw, sig_y, 0.5, c_label());
     ctxt_l(
