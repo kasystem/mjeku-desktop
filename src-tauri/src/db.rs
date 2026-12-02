@@ -741,6 +741,40 @@ mod vat_service_tests {
 }
 
 #[cfg(test)]
+mod certificate_coupon_tests {
+    use super::*;
+
+    /// Certifikata = shërbim (kategoria "Certifikata") → vizitë → rresht fiskal → pagesë → rreshtat e kuponit.
+    #[test]
+    fn certificate_becomes_a_paid_fiscal_line() {
+        let db = Db::new_in_memory().unwrap();
+        let svc = db.services_upsert(serde_json::from_value(serde_json::json!({
+            "title":"Certifikatë test","default_price":12.5,"category":"Certifikata","notes":null
+        })).unwrap()).unwrap();
+        db.conn().unwrap().execute("INSERT INTO clients(id,name,deleted) VALUES('c1','Pacient Test',0)", []).unwrap();
+        let visit = db.visits_upsert(serde_json::from_value(serde_json::json!({
+            "client_id":"c1","date":"2026-12-02","status":"final","notes":"Certifikatë: Certifikatë test"
+        })).unwrap()).unwrap();
+        db.visit_items_upsert(serde_json::from_value(serde_json::json!({
+            "visit_id":visit.id,"client_id":"c1","title":svc.title,"qty":2.0,"unit_price":12.5,"fiscal":true,
+            "vat_code":"C","notes":"Certifikatë","catalog_item_id":svc.id,"catalog_item_type":"service",
+            "atk_category_code":svc.atk_category_code,"atk_unit_code":svc.atk_unit_code
+        })).unwrap()).unwrap();
+        db.sales_upsert(serde_json::from_value(serde_json::json!({
+            "id":visit.id,"client_id":"c1","date":"2026-12-02","total":25.0,"notes":"Certifikatë: Certifikatë test"
+        })).unwrap()).unwrap();
+        db.payments_replace_for_sale(&visit.id, vec![serde_json::from_value(serde_json::json!({
+            "client_id":"c1","sale_id":visit.id,"date":"2026-12-02","amount":25.0,"method":"cash","notes":null
+        })).unwrap()]).unwrap();
+        let data = db.sef_collect_sale(&visit.id, false).unwrap();
+        assert_eq!(data.items.len(), 1);
+        assert_eq!(data.items[0].catalog_item_id.as_deref(), Some(svc.id.as_str()));
+        assert!((data.items[0].qty * data.items[0].unit_price - 25.0).abs() < 1e-9);
+        assert_eq!(data.payments, vec![("cash".to_string(), 25.0)]);
+    }
+}
+
+#[cfg(test)]
 mod orthopedic_lifecycle_tests {
     use super::*;
 
@@ -3294,6 +3328,7 @@ impl Db {
     }
 
     fn run_migrations(conn: &Connection) -> anyhow::Result<()> {
+        crate::clinical_share::ensure_table(conn)?;
         // Additive migrations for older local DBs. Keep these idempotent.
         // clients
         for (col, ddl) in [
@@ -7938,6 +7973,7 @@ impl Db {
         };
         let payload = serde_json::to_string(&row)?;
         Self::queue_replace_pending_tx(&tx, "visits", &row.id, "upsert", &payload, &now)?;
+        crate::clinical_share::assign(&tx, "visit", &row.id, row.date.as_deref())?;
         tx.commit()?;
         Ok(row)
     }
@@ -8639,6 +8675,11 @@ impl Db {
         };
         let payload = serde_json::to_string(&row)?;
         Self::queue_replace_pending_tx(&tx, "visit_items", &row.id, "upsert", &payload, &now)?;
+        let visit_date: Option<String> = tx
+            .query_row("SELECT date FROM visits WHERE id=?1", params![&row.visit_id], |r| r.get(0))
+            .optional()?
+            .flatten();
+        crate::clinical_share::assign(&tx, "action", &row.id, visit_date.as_deref())?;
         tx.commit()?;
         Ok(row)
     }

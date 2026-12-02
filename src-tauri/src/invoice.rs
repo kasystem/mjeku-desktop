@@ -49,6 +49,8 @@ pub struct VisitPdfData {
     pub header_png: Option<Vec<u8>>,
     pub logo_png: Option<Vec<u8>>,
     pub visit_id: String,
+    pub protocol_no: Option<String>,
+    pub client_allergies: Option<String>,
     pub date: Option<String>,
     pub visit_time: Option<String>,
     pub status: String,
@@ -996,6 +998,7 @@ pub fn render_visit_pdf(data: &VisitPdfData) -> anyhow::Result<Vec<u8>> {
     }
 
     for (label, value) in &[
+        ("Protokolli", opt(&data.protocol_no)),
         ("Nr. Vizites", id_disp.as_str()),
         ("Data", date_str.as_str()),
         ("Ora", time_str.as_str()),
@@ -1010,6 +1013,12 @@ pub fn render_visit_pdf(data: &VisitPdfData) -> anyhow::Result<Vec<u8>> {
         right_y -= LH - 0.5;
     }
 
+    let allergies = clamp_text(opt(&data.client_allergies), 90);
+    if !allergies.trim().is_empty() {
+        y = left_y.min(right_y);
+        info_row(&layer, &font_b, ML, y, "Alergjite", &allergies, 17.0);
+        left_y = y - LH;
+    }
     y = left_y.min(right_y) - 5.0;
 
     // ── Vital signs ────────────────────────────────────────────────────────
@@ -1755,6 +1764,8 @@ mod tests {
             header_png: None,
             logo_png: None,
             visit_id: "V-2026-0198".to_string(),
+            protocol_no: Some("0120/2026".to_string()),
+            client_allergies: Some("Penicilinë".to_string()),
             date: Some("2026-06-27".to_string()),
             visit_time: Some("10:30".to_string()),
             status: "Final".to_string(),

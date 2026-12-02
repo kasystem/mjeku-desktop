@@ -206,6 +206,9 @@ pub const COMMANDS: &[&str] = &[
     "migration_import",
     "migration_batches",
     "migration_undo",
+    "patient_safety",
+    "patient_allergies_set",
+    "protocol_list",
 ];
 
 pub async fn dispatch(app: &AppHandle, st: &'static AppState, cmd: &str, args: Value) -> Result<Value, Value> {
@@ -1663,6 +1666,26 @@ pub async fn dispatch(app: &AppHandle, st: &'static AppState, cmd: &str, args: V
             }
             let a: A = serde_json::from_value(if args.is_null() { Value::Object(Default::default()) } else { args }).map_err(|e| Value::String(format!("invalid args for migration_undo: {e}")))?;
             IntoResp::into_resp(migration_undo(State(st), a.batch_id).await)
+        }
+        "patient_safety" => {
+            #[derive(serde::Deserialize)]
+            struct A {
+                #[serde(rename = "clientId")] client_id: String,
+            }
+            let a: A = serde_json::from_value(if args.is_null() { Value::Object(Default::default()) } else { args }).map_err(|e| Value::String(format!("invalid args for patient_safety: {e}")))?;
+            IntoResp::into_resp(patient_safety(State(st), a.client_id).await)
+        }
+        "patient_allergies_set" => {
+            #[derive(serde::Deserialize)]
+            struct A {
+                #[serde(rename = "clientId")] client_id: String,
+                #[serde(rename = "value")] value: String,
+            }
+            let a: A = serde_json::from_value(if args.is_null() { Value::Object(Default::default()) } else { args }).map_err(|e| Value::String(format!("invalid args for patient_allergies_set: {e}")))?;
+            IntoResp::into_resp(patient_allergies_set(State(st), a.client_id, a.value).await)
+        }
+        "protocol_list" => {
+            IntoResp::into_resp(protocol_list(State(st)).await)
         }
         other => Err(Value::String(format!("Komanda e panjohur: {other}"))),
     }

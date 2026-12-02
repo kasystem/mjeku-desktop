@@ -6,6 +6,7 @@ mod error_logs;
 mod invoice;
 mod lab_devices;
 mod license_engine;
+mod clinical_share;
 mod migration;
 mod models;
 mod orthopedics_pdf;
@@ -1763,6 +1764,52 @@ async fn require_owner(state: &State<'_, AppState>) -> Result<SessionKind, Strin
     }
 }
 
+// ---- Alergjitë / EKG / EHO për çdo mjek + numri i protokollit ----
+
+#[cfg_attr(not(feature = "embedded"), tauri::command)]
+async fn patient_safety(
+    state: State<'_, AppState>,
+    client_id: String,
+) -> Result<crate::clinical_share::PatientSafety, String> {
+    let session = require_login(&state).await?;
+    // Arkëtari i sheh alergjitë, por jo raportet mjekësore.
+    let can_reports = matches!(
+        session,
+        SessionKind::Doctor { .. } | SessionKind::User { role: crate::auth::UserRole::Owner }
+    );
+    let db = state.db.clone();
+    tokio::task::spawn_blocking(move || crate::clinical_share::patient_safety(&db, client_id.trim(), can_reports))
+        .await
+        .map_err(err_string)?
+        .map_err(err_string)
+}
+
+#[cfg_attr(not(feature = "embedded"), tauri::command)]
+async fn patient_allergies_set(
+    state: State<'_, AppState>,
+    client_id: String,
+    value: String,
+) -> Result<(), String> {
+    let _ = require_login(&state).await?;
+    let db = state.db.clone();
+    tokio::task::spawn_blocking(move || crate::clinical_share::allergies_set(&db, client_id.trim(), &value))
+        .await
+        .map_err(err_string)?
+        .map_err(err_string)
+}
+
+#[cfg_attr(not(feature = "embedded"), tauri::command)]
+async fn protocol_list(
+    state: State<'_, AppState>,
+) -> Result<Vec<crate::clinical_share::ProtocolRow>, String> {
+    let _ = require_login(&state).await?;
+    let db = state.db.clone();
+    tokio::task::spawn_blocking(move || crate::clinical_share::protocol_list(&db))
+        .await
+        .map_err(err_string)?
+        .map_err(err_string)
+}
+
 // ---- Cilësimet → "Nga një aplikacion tjetër" (vetëm pronari / mjeku admin) ----
 
 async fn require_migration(state: &State<'_, AppState>) -> Result<(), String> {
@@ -2926,6 +2973,9 @@ async fn settings_set(
     }
     let owner_managed = k == FISCAL_PRINTER_PROVIDER_KEY
         || k == SEF_PRINTER_NAME_KEY
+        || k == "module_certificates"
+        || k == crate::clinical_share::KEY_SCOPE
+        || k == crate::clinical_share::KEY_START
         || CENTRAL_BUSINESS_SETTING_KEYS.contains(&k.as_str());
     if owner_managed {
         let _ = require_owner(&state).await?;
@@ -4562,7 +4612,10 @@ async fn visit_export_pdf(
             .filter(|x| x.deleted == 0)
             .map(|it| crate::invoice::InvoiceLine {
                 tooth: it.tooth,
-                title: it.title,
+                title: match crate::clinical_share::protocol_number(&db, "action", &it.id) {
+                    Some(n) => format!("{} (Nr. {})", it.title, n),
+                    None => it.title,
+                },
                 qty: it.qty,
                 unit_price: it.unit_price,
                 fiscal: it.fiscal == 1,
@@ -4578,6 +4631,8 @@ async fn visit_export_pdf(
             header_png,
             logo_png,
             visit_id: visit.id.clone(),
+            protocol_no: crate::clinical_share::protocol_number(&db, "visit", &visit.id),
+            client_allergies: client.allergies,
             date: visit.date.clone(),
             visit_time: visit.visit_time.clone(),
             status: visit.status.clone(),
@@ -7354,7 +7409,10 @@ pub fn run() {
             migration_analyze,
             migration_import,
             migration_batches,
-            migration_undo
+            migration_undo,
+            patient_safety,
+            patient_allergies_set,
+            protocol_list
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
