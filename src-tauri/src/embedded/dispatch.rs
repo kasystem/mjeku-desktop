@@ -202,6 +202,10 @@ pub const COMMANDS: &[&str] = &[
     "offer_delete",
     "offer_set_status",
     "offer_pdf",
+    "migration_analyze",
+    "migration_import",
+    "migration_batches",
+    "migration_undo",
 ];
 
 pub async fn dispatch(app: &AppHandle, st: &'static AppState, cmd: &str, args: Value) -> Result<Value, Value> {
@@ -1628,6 +1632,37 @@ pub async fn dispatch(app: &AppHandle, st: &'static AppState, cmd: &str, args: V
             }
             let a: A = serde_json::from_value(if args.is_null() { Value::Object(Default::default()) } else { args }).map_err(|e| Value::String(format!("invalid args for offer_pdf: {e}")))?;
             IntoResp::into_resp(offer_pdf(app.clone(), State(st), a.offer_id).await)
+        }
+        "migration_analyze" => {
+            #[derive(serde::Deserialize)]
+            struct A {
+                #[serde(rename = "fileName")] file_name: String,
+                #[serde(rename = "dataBase64")] data_base64: String,
+                #[serde(rename = "mapping")] mapping: Option<HashMap<String, usize>>,
+            }
+            let a: A = serde_json::from_value(if args.is_null() { Value::Object(Default::default()) } else { args }).map_err(|e| Value::String(format!("invalid args for migration_analyze: {e}")))?;
+            IntoResp::into_resp(migration_analyze(State(st), a.file_name, a.data_base64, a.mapping).await)
+        }
+        "migration_import" => {
+            #[derive(serde::Deserialize)]
+            struct A {
+                #[serde(rename = "fileName")] file_name: String,
+                #[serde(rename = "dataBase64")] data_base64: String,
+                #[serde(rename = "options")] options: crate::migration::ImportOptions,
+            }
+            let a: A = serde_json::from_value(if args.is_null() { Value::Object(Default::default()) } else { args }).map_err(|e| Value::String(format!("invalid args for migration_import: {e}")))?;
+            IntoResp::into_resp(migration_import(State(st), a.file_name, a.data_base64, a.options).await)
+        }
+        "migration_batches" => {
+            IntoResp::into_resp(migration_batches(State(st)).await)
+        }
+        "migration_undo" => {
+            #[derive(serde::Deserialize)]
+            struct A {
+                #[serde(rename = "batchId")] batch_id: String,
+            }
+            let a: A = serde_json::from_value(if args.is_null() { Value::Object(Default::default()) } else { args }).map_err(|e| Value::String(format!("invalid args for migration_undo: {e}")))?;
+            IntoResp::into_resp(migration_undo(State(st), a.batch_id).await)
         }
         other => Err(Value::String(format!("Komanda e panjohur: {other}"))),
     }

@@ -1060,6 +1060,7 @@ mod card_login_tests {
     fn doctor(db: &Db, code: &str) -> String {
         let d = db
             .doctors_upsert(DoctorUpsertInput {
+                modules: None,
                 id: None,
                 code: Some(code.to_string()),
                 name: format!("Dr {code}"),

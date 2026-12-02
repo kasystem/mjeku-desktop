@@ -3264,7 +3264,7 @@ impl Db {
         &self.db_path
     }
 
-    fn conn(&self) -> anyhow::Result<std::sync::MutexGuard<'_, Connection>> {
+    pub(crate) fn conn(&self) -> anyhow::Result<std::sync::MutexGuard<'_, Connection>> {
         self.conn.lock().map_err(|_| anyhow!("db mutex poisoned"))
     }
 
@@ -4170,7 +4170,7 @@ impl Db {
         Ok(())
     }
 
-    fn queue_replace_pending_tx(
+    pub(crate) fn queue_replace_pending_tx(
         tx: &rusqlite::Transaction<'_>,
         table: &str,
         row_id: &str,
@@ -4212,7 +4212,7 @@ impl Db {
            name LIKE ?1 OR phone LIKE ?1 OR email LIKE ?1 OR COALESCE(patient_code,'') LIKE ?1
          )
          ORDER BY updated_at DESC
-         LIMIT 1000",
+         LIMIT 50000",
       )?;
             let rows = stmt.query_map(params![like], |row| {
                 Ok(Client {
@@ -4250,7 +4250,7 @@ impl Db {
        FROM clients
        WHERE deleted = 0
        ORDER BY updated_at DESC
-       LIMIT 1000",
+       LIMIT 50000",
     )?;
         let rows = stmt.query_map([], |row| {
             Ok(Client {
@@ -7629,7 +7629,7 @@ impl Db {
             args.push(d.into());
         }
 
-        sql.push_str(" ORDER BY date DESC, updated_at DESC LIMIT 2000");
+        sql.push_str(" ORDER BY date DESC, updated_at DESC LIMIT 50000");
 
         let conn = self.conn()?;
         let mut stmt = conn.prepare(&sql)?;

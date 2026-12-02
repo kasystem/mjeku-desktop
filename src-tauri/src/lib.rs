@@ -6,6 +6,7 @@ mod error_logs;
 mod invoice;
 mod lab_devices;
 mod license_engine;
+mod migration;
 mod models;
 mod orthopedics_pdf;
 mod physiotherapy_pdf;
@@ -1760,6 +1761,87 @@ async fn require_owner(state: &State<'_, AppState>) -> Result<SessionKind, Strin
         SessionKind::Doctor { is_admin: true, .. } => Ok(s),
         _ => Err("nuk ke akses per kete seksion".to_string()),
     }
+}
+
+// ---- Cilësimet → "Nga një aplikacion tjetër" (vetëm pronari / mjeku admin) ----
+
+async fn require_migration(state: &State<'_, AppState>) -> Result<(), String> {
+    let _ = require_owner(state).await?;
+    if state.is_demo_mode {
+        return Err("Kalimi nga një aplikacion tjetër nuk punon në modalitetin Demo.".to_string());
+    }
+    Ok(())
+}
+
+fn migration_bytes(data_base64: &str) -> anyhow::Result<Vec<u8>> {
+    use base64::Engine as _;
+    let raw = data_base64.rsplit(',').next().unwrap_or("");
+    base64::engine::general_purpose::STANDARD
+        .decode(raw.trim())
+        .map_err(|_| anyhow::anyhow!("Skedari s'u lexua."))
+}
+
+#[cfg_attr(not(feature = "embedded"), tauri::command)]
+async fn migration_analyze(
+    state: State<'_, AppState>,
+    file_name: String,
+    data_base64: String,
+    mapping: Option<HashMap<String, usize>>,
+) -> Result<crate::migration::Preview, String> {
+    require_migration(&state).await?;
+    let db = state.db.clone();
+    tokio::task::spawn_blocking(move || {
+        let bytes = migration_bytes(&data_base64)?;
+        let clinic = db.setting_get("clinic_id")?.unwrap_or_default();
+        crate::migration::analyze(&db, clinic.trim(), &bytes, &file_name, mapping.as_ref())
+    })
+    .await
+    .map_err(err_string)?
+    .map_err(err_string)
+}
+
+#[cfg_attr(not(feature = "embedded"), tauri::command)]
+async fn migration_import(
+    state: State<'_, AppState>,
+    file_name: String,
+    data_base64: String,
+    options: crate::migration::ImportOptions,
+) -> Result<crate::migration::ImportResult, String> {
+    require_migration(&state).await?;
+    let db = state.db.clone();
+    tokio::task::spawn_blocking(move || {
+        let bytes = migration_bytes(&data_base64)?;
+        let clinic = db.setting_get("clinic_id")?.unwrap_or_default();
+        crate::migration::import(&db, clinic.trim(), &bytes, &file_name, &options)
+    })
+    .await
+    .map_err(err_string)?
+    .map_err(err_string)
+}
+
+#[cfg_attr(not(feature = "embedded"), tauri::command)]
+async fn migration_batches(
+    state: State<'_, AppState>,
+) -> Result<Vec<crate::migration::BatchInfo>, String> {
+    require_migration(&state).await?;
+    let db = state.db.clone();
+    tokio::task::spawn_blocking(move || crate::migration::batches(&db))
+        .await
+        .map_err(err_string)?
+        .map_err(err_string)
+}
+
+#[cfg_attr(not(feature = "embedded"), tauri::command)]
+async fn migration_undo(
+    state: State<'_, AppState>,
+    batch_id: String,
+) -> Result<crate::migration::UndoResult, String> {
+    require_migration(&state).await?;
+    let db = state.db.clone();
+    tokio::task::spawn_blocking(move || crate::migration::undo(&db, &batch_id))
+        .await
+        .map_err(err_string)?
+        .map_err(err_string)
 }
 
 #[cfg_attr(not(feature = "embedded"), tauri::command)]
@@ -7268,7 +7350,11 @@ pub fn run() {
             offer_upsert,
             offer_delete,
             offer_set_status,
-            offer_pdf
+            offer_pdf,
+            migration_analyze,
+            migration_import,
+            migration_batches,
+            migration_undo
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
