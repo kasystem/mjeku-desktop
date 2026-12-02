@@ -63,6 +63,17 @@ fn extract(report: &str) -> Vec<(&'static str, String)> {
     out
 }
 
+/// EKG, EHO dhe "Tjera" të një vizite, për raportin e printuar.
+pub fn visit_notes(report: Option<&str>) -> (Option<String>, Option<String>, Option<String>) {
+    let report = report.unwrap_or("");
+    let join = |kind: &str| {
+        let t: Vec<String> = extract(report).into_iter().filter(|(k, _)| *k == kind).map(|(_, t)| t).collect();
+        (!t.is_empty()).then(|| t.join("\n"))
+    };
+    let others = serde_json::from_str::<serde_json::Value>(report).ok().map(|v| text(&v, "tjera")).filter(|t| !t.is_empty());
+    (join("EKG"), join("EHO"), others)
+}
+
 pub fn patient_safety(db: &Db, client_id: &str, can_reports: bool) -> anyhow::Result<PatientSafety> {
     let Some(client) = db.clients_get(client_id)? else { bail!("Pacienti nuk u gjet.") };
     let conn = db.conn()?;
@@ -106,75 +117,45 @@ pub fn allergies_set(db: &Db, client_id: &str, value: &str) -> anyhow::Result<()
     Ok(())
 }
 
-// ---- Numri i protokollit ----
+// ---- Numri i protokollit (shkruhet me dorë nga libri fizik i klinikës) ----
 
 pub const KEY_SCOPE: &str = "protocol_scope"; // "" (jo) | "visit" | "action"
-pub const KEY_START: &str = "protocol_start";
 
-/// Vetëm në këtë pajisje (nuk sinkronizohet ende). Numri i një rreshti të fshirë nuk ripërdoret.
+/// Vetëm në këtë pajisje (pronari 2026-12-02: pa cloud). Numri merret nga libri fizik; Mjeku nuk cakton numra.
 pub fn ensure_table(conn: &Connection) -> anyhow::Result<()> {
     conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS protocol_numbers (
-           entity_type TEXT NOT NULL, entity_id TEXT NOT NULL, year TEXT NOT NULL, seq INTEGER NOT NULL DEFAULT 0,
-           number TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL, PRIMARY KEY (entity_type, entity_id));",
+        "CREATE TABLE IF NOT EXISTS protocol_book (
+           entity_type TEXT NOT NULL, entity_id TEXT NOT NULL, number TEXT NOT NULL, updated_at TEXT NOT NULL,
+           PRIMARY KEY (entity_type, entity_id));",
     )?;
     Ok(())
 }
 
-fn setting(conn: &Connection, key: &str) -> anyhow::Result<String> {
-    Ok(conn
-        .query_row("SELECT value FROM app_settings WHERE key=?1", params![key], |r| r.get::<_, Option<String>>(0))
-        .optional()?
-        .flatten()
-        .unwrap_or_default()
-        .trim()
-        .to_string())
-}
-
-/// Thirret brenda të njëjtit transaksion me ruajtjen e vizitës/veprimit. Një numër i dhënë nuk ndryshon.
-pub fn assign(conn: &Connection, entity_type: &str, entity_id: &str, date: Option<&str>) -> anyhow::Result<()> {
-    if setting(conn, KEY_SCOPE)? != entity_type {
-        return Ok(());
+/// Numër bosh = hiqet.
+pub fn protocol_set(db: &Db, entity_type: &str, entity_id: &str, number: &str) -> anyhow::Result<()> {
+    let number = number.trim();
+    if !matches!(entity_type, "visit" | "action") || entity_id.trim().is_empty() {
+        bail!("Vizita ose veprimi mungon.");
     }
-    let exists: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM protocol_numbers WHERE entity_type=?1 AND entity_id=?2)",
-        params![entity_type, entity_id], |r| r.get(0),
-    )?;
-    if exists {
-        return Ok(());
+    if number.chars().count() > 30 {
+        bail!("Numri i protokollit është shumë i gjatë (më së shumti 30 shenja).");
     }
-    let year = date
-        .and_then(|d| d.get(0..4))
-        .filter(|y| y.chars().all(|c| c.is_ascii_digit()))
-        .map(str::to_string)
-        .unwrap_or_else(|| chrono::Local::now().format("%Y").to_string());
-    let device: String = setting(conn, "device_number")?.chars().filter(|c| c.is_ascii_digit()).collect();
-    let max: i64 = conn.query_row("SELECT COALESCE(MAX(seq),0) FROM protocol_numbers WHERE year=?1", params![year], |r| r.get(0))?;
-    // Numri fillestar vlen vetëm për vitin e caktuar me të: "numri/viti".
-    let start = setting(conn, KEY_START)?;
-    let first = match start.split_once('/') {
-        Some((n, y)) if y == year => n.parse::<i64>().unwrap_or(1),
-        _ => 1,
-    };
-    let mut seq = (max + 1).max(first);
-    loop {
-        let number = if device.is_empty() || device == "1" { format!("{seq:04}/{year}") } else { format!("{device}-{seq:04}/{year}") };
-        let taken: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM protocol_numbers WHERE number=?1)", params![number], |r| r.get(0))?;
-        if taken {
-            seq += 1;
-            continue;
-        }
+    let conn = db.conn()?;
+    if number.is_empty() {
+        conn.execute("DELETE FROM protocol_book WHERE entity_type=?1 AND entity_id=?2", params![entity_type, entity_id])?;
+    } else {
         conn.execute(
-            "INSERT INTO protocol_numbers (entity_type,entity_id,year,seq,number,created_at) VALUES (?1,?2,?3,?4,?5,?6)",
-            params![entity_type, entity_id, year, seq, number, now_iso()],
+            "INSERT INTO protocol_book (entity_type,entity_id,number,updated_at) VALUES (?1,?2,?3,?4)
+             ON CONFLICT(entity_type,entity_id) DO UPDATE SET number=excluded.number, updated_at=excluded.updated_at",
+            params![entity_type, entity_id, number, now_iso()],
         )?;
-        return Ok(());
     }
+    Ok(())
 }
 
 pub fn protocol_list(db: &Db) -> anyhow::Result<Vec<ProtocolRow>> {
     let conn = db.conn()?;
-    let mut stmt = conn.prepare("SELECT entity_type, entity_id, number FROM protocol_numbers")?;
+    let mut stmt = conn.prepare("SELECT entity_type, entity_id, number FROM protocol_book")?;
     let rows = stmt
         .query_map([], |r| Ok(ProtocolRow { entity_type: r.get(0)?, entity_id: r.get(1)?, number: r.get(2)? }))?
         .collect::<Result<Vec<_>, _>>()?;
@@ -184,7 +165,7 @@ pub fn protocol_list(db: &Db) -> anyhow::Result<Vec<ProtocolRow>> {
 pub fn protocol_number(db: &Db, entity_type: &str, entity_id: &str) -> Option<String> {
     let conn = db.conn().ok()?;
     conn.query_row(
-        "SELECT number FROM protocol_numbers WHERE entity_type=?1 AND entity_id=?2",
+        "SELECT number FROM protocol_book WHERE entity_type=?1 AND entity_id=?2",
         params![entity_type, entity_id], |r| r.get(0),
     ).optional().ok().flatten()
 }
@@ -225,27 +206,17 @@ mod clinical_share_tests {
     }
 
     #[test]
-    fn protocol_numbers_are_optional_stable_and_yearly() {
+    fn protocol_number_is_typed_by_hand_only() {
         let db = db();
-        let off = visit(&db, "2026-05-01", None);
-        assert!(protocol_number(&db, "visit", &off).is_none());
         db.setting_set(KEY_SCOPE, "visit").unwrap();
-        db.setting_set(KEY_START, "120/2026").unwrap();
         let a = visit(&db, "2026-05-01", None);
-        let b = visit(&db, "2026-05-02", None);
-        let next_year = visit(&db, "2027-01-01", None);
-        assert_eq!(protocol_number(&db, "visit", &a).as_deref(), Some("0120/2026"));
-        assert_eq!(protocol_number(&db, "visit", &b).as_deref(), Some("0121/2026"));
-        assert_eq!(protocol_number(&db, "visit", &next_year).as_deref(), Some("0001/2027"));
-        db.visits_delete(&b).unwrap();
-        let c = visit(&db, "2026-05-03", None);
-        assert_eq!(protocol_number(&db, "visit", &c).as_deref(), Some("0122/2026"));
+        assert!(protocol_number(&db, "visit", &a).is_none());
+        protocol_set(&db, "visit", &a, " 1204/26 ").unwrap();
+        assert_eq!(protocol_number(&db, "visit", &a).as_deref(), Some("1204/26"));
         db.visits_upsert(serde_json::from_value(serde_json::json!({"id":a,"client_id":"c1","date":"2026-05-01","status":"final"})).unwrap()).unwrap();
-        assert_eq!(protocol_number(&db, "visit", &a).as_deref(), Some("0120/2026"));
-        db.setting_set(KEY_SCOPE, "action").unwrap();
-        let item = db.visit_items_upsert(serde_json::from_value(serde_json::json!({
-            "visit_id":a,"client_id":"c1","title":"EKG","qty":1.0,"unit_price":5.0
-        })).unwrap()).unwrap();
-        assert_eq!(protocol_number(&db, "action", &item.id).as_deref(), Some("0123/2026"));
+        assert_eq!(protocol_number(&db, "visit", &a).as_deref(), Some("1204/26"));
+        protocol_set(&db, "visit", &a, "").unwrap();
+        assert!(protocol_number(&db, "visit", &a).is_none());
+        assert!(protocol_set(&db, "tjeter", &a, "1").is_err());
     }
 }

@@ -209,6 +209,7 @@ pub const COMMANDS: &[&str] = &[
     "patient_safety",
     "patient_allergies_set",
     "protocol_list",
+    "protocol_set",
 ];
 
 pub async fn dispatch(app: &AppHandle, st: &'static AppState, cmd: &str, args: Value) -> Result<Value, Value> {
@@ -1686,6 +1687,16 @@ pub async fn dispatch(app: &AppHandle, st: &'static AppState, cmd: &str, args: V
         }
         "protocol_list" => {
             IntoResp::into_resp(protocol_list(State(st)).await)
+        }
+        "protocol_set" => {
+            #[derive(serde::Deserialize)]
+            struct A {
+                #[serde(rename = "entityType")] entity_type: String,
+                #[serde(rename = "entityId")] entity_id: String,
+                #[serde(rename = "number")] number: String,
+            }
+            let a: A = serde_json::from_value(if args.is_null() { Value::Object(Default::default()) } else { args }).map_err(|e| Value::String(format!("invalid args for protocol_set: {e}")))?;
+            IntoResp::into_resp(protocol_set(State(st), a.entity_type, a.entity_id, a.number).await)
         }
         other => Err(Value::String(format!("Komanda e panjohur: {other}"))),
     }

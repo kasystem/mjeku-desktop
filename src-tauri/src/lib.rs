@@ -1764,6 +1764,12 @@ async fn require_owner(state: &State<'_, AppState>) -> Result<SessionKind, Strin
     }
 }
 
+fn clinic_contact(db: &Db) -> crate::invoice::ClinicContact {
+    let g = |k: &str| db.setting_get(k).ok().flatten().unwrap_or_default().trim().to_string();
+    let address = [g("clinic_address"), g("clinic_city")].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(", ");
+    crate::invoice::ClinicContact { phone: g("clinic_phone"), address, business_no: g("clinic_business_no"), email: g("clinic_email") }
+}
+
 // ---- Alergjitë / EKG / EHO për çdo mjek + numri i protokollit ----
 
 #[cfg_attr(not(feature = "embedded"), tauri::command)]
@@ -1808,6 +1814,38 @@ async fn protocol_list(
         .await
         .map_err(err_string)?
         .map_err(err_string)
+}
+
+#[cfg_attr(not(feature = "embedded"), tauri::command)]
+async fn protocol_set(
+    state: State<'_, AppState>,
+    entity_type: String,
+    entity_id: String,
+    number: String,
+) -> Result<(), String> {
+    let session = require_login(&state).await?;
+    let db = state.db.clone();
+    tokio::task::spawn_blocking(move || {
+        let visit_id = if entity_type == "action" {
+            db.visit_items_get(&entity_id)?
+                .ok_or_else(|| anyhow::anyhow!("procedura nuk u gjet"))?
+                .visit_id
+        } else {
+            entity_id.clone()
+        };
+        let v = db
+            .visits_get(&visit_id)?
+            .ok_or_else(|| anyhow::anyhow!("vizita nuk u gjet"))?;
+        if let SessionKind::Doctor { doctor_id, is_admin: false } = &session {
+            if v.doctor_id.as_deref() != Some(doctor_id.as_str()) {
+                bail!("nuk ke akses per kete vizite");
+            }
+        }
+        crate::clinical_share::protocol_set(&db, &entity_type, &entity_id, &number)
+    })
+    .await
+    .map_err(err_string)?
+    .map_err(err_string)
 }
 
 // ---- Cilësimet → "Nga një aplikacion tjetër" (vetëm pronari / mjeku admin) ----
@@ -2975,7 +3013,6 @@ async fn settings_set(
         || k == SEF_PRINTER_NAME_KEY
         || k == "module_certificates"
         || k == crate::clinical_share::KEY_SCOPE
-        || k == crate::clinical_share::KEY_START
         || CENTRAL_BUSINESS_SETTING_KEYS.contains(&k.as_str());
     if owner_managed {
         let _ = require_owner(&state).await?;
@@ -4587,19 +4624,15 @@ async fn visit_export_pdf(
             .map_err(err_string)?
             .ok_or_else(|| "pacienti nuk u gjet".to_string())?;
 
-        let doctor_name = if let Some(did) = visit
+        let (doctor_name, doctor_title, doctor_specialty, doctor_phone) = visit
             .doctor_id
             .as_deref()
             .map(str::trim)
             .filter(|x| !x.is_empty())
-        {
-            db.doctors_list(None)
-                .ok()
-                .and_then(|rows| rows.into_iter().find(|d| d.id == did))
-                .map(|d| d.name)
-        } else {
-            None
-        };
+            .and_then(|did| db.doctors_get(did).ok().flatten())
+            .map(|d| (Some(d.name), d.title, d.specialty, d.phone))
+            .unwrap_or((None, None, None, None));
+        let (ekg, eho, others) = crate::clinical_share::visit_notes(visit.specialty_report.as_deref());
 
         let lines: Vec<crate::invoice::InvoiceLine> = db
             .visit_items_list(Some(crate::models::VisitItemsListFilters {
@@ -4633,6 +4666,14 @@ async fn visit_export_pdf(
             visit_id: visit.id.clone(),
             protocol_no: crate::clinical_share::protocol_number(&db, "visit", &visit.id),
             client_allergies: client.allergies,
+            client_gender: client.gender,
+            doctor_title,
+            doctor_specialty,
+            doctor_phone,
+            ekg,
+            eho,
+            others,
+            contact: clinic_contact(&db),
             date: visit.date.clone(),
             visit_time: visit.visit_time.clone(),
             status: visit.status.clone(),
@@ -5923,6 +5964,8 @@ async fn prescription_export_pdf(
 
         let today = chrono::Local::now().format("%Y-%m-%d").to_string();
 
+        let mut vitals: Option<String> = None;
+        let mut protocol_no: Option<String> = None;
         let (date, doctor_id_opt, client_opt, diagnosis, content_final, file_tag) = match &visit_id
         {
             Some(vid) => {
@@ -5944,6 +5987,34 @@ async fn prescription_export_pdf(
                     .clients_get(&visit.client_id)
                     .map_err(err_string)?
                     .ok_or_else(|| "pacienti nuk u gjet".to_string())?;
+                protocol_no = crate::clinical_share::protocol_number(&db, "visit", &visit.id);
+                let (ekg, _, others) = crate::clinical_share::visit_notes(visit.specialty_report.as_deref());
+                let mut parts: Vec<String> = Vec::new();
+                let mut add = |label: &str, v: &Option<String>, u: &Option<String>| {
+                    let v = v.as_deref().unwrap_or("").trim().to_string();
+                    if !v.is_empty() {
+                        parts.push(format!("{label}: {v} {}", u.as_deref().unwrap_or("").trim()).trim().to_string());
+                    }
+                };
+                add("Pesha", &visit.body_weight, &visit.body_weight_unit);
+                add("Gjatesia", &visit.body_height, &visit.body_height_unit);
+                add("Perimetri i kokes", &visit.head_circumference, &visit.head_circumference_unit);
+                add("Temperatura", &visit.body_temperature, &visit.body_temperature_unit);
+                add("Pulsi", &visit.pulse, &visit.pulse_unit);
+                add("Glicemia", &visit.glycemia, &visit.glycemia_unit);
+                add("Oksigjeni", &visit.blood_oxygen, &visit.blood_oxygen_unit);
+                add("BMI", &visit.bmi, &None);
+                let (bs, bd) = (
+                    visit.blood_pressure_systolic.as_deref().unwrap_or("").trim(),
+                    visit.blood_pressure_diastolic.as_deref().unwrap_or("").trim(),
+                );
+                let bp = (!bs.is_empty() || !bd.is_empty())
+                    .then(|| format!("{}/{}", if bs.is_empty() { "-" } else { bs }, if bd.is_empty() { "-" } else { bd }));
+                add("Tensioni arterial", &bp, &visit.blood_pressure_unit);
+                let short = |v: Option<String>| v.map(|t| t.lines().next().unwrap_or("").chars().take(120).collect::<String>());
+                add("EKG", &short(ekg), &None);
+                add("Tjera", &short(others), &None);
+                vitals = (!parts.is_empty()).then(|| parts.join("; "));
                 let content = content_in.clone().or_else(|| visit.therapies.clone());
                 (
                     visit.date.clone().unwrap_or_else(|| today.clone()),
@@ -5987,7 +6058,7 @@ async fn prescription_export_pdf(
             }
         };
 
-        let (doctor_name, doctor_title, doctor_specialty) = if let Some(did) = doctor_id_opt
+        let (doctor_name, doctor_title, doctor_specialty, doctor_phone) = if let Some(did) = doctor_id_opt
             .as_deref()
             .map(str::trim)
             .filter(|x| !x.is_empty())
@@ -5995,10 +6066,10 @@ async fn prescription_export_pdf(
             db.doctors_get(did)
                 .ok()
                 .flatten()
-                .map(|d| (Some(d.name), d.title, d.specialty))
-                .unwrap_or((None, None, None))
+                .map(|d| (Some(d.name), d.title, d.specialty, d.phone))
+                .unwrap_or((None, None, None, None))
         } else {
-            (None, None, None)
+            (None, None, None, None)
         };
 
         // Numri i recetës/udhëzimit — caktohet vetëm kur ruhet (jo në parapamje), që të mos harxhohen numra.
@@ -6050,6 +6121,16 @@ async fn prescription_export_pdf(
             client_name: client_opt.as_ref().map(|c| c.name.clone()),
             client_dob: client_opt.as_ref().and_then(|c| c.dob.clone()),
             client_code: client_opt.as_ref().and_then(|c| c.patient_code.clone()),
+            client_address: client_opt.as_ref().map(|c| {
+                [c.address.as_deref(), c.city.as_deref()].into_iter().flatten().map(str::trim).filter(|x| !x.is_empty()).collect::<Vec<_>>().join(", ")
+            }),
+            client_gender: client_opt.as_ref().and_then(|c| c.gender.clone()),
+            client_phone: client_opt.as_ref().and_then(|c| c.phone.clone()),
+            client_allergies: client_opt.as_ref().and_then(|c| c.allergies.clone()),
+            vitals,
+            protocol_no,
+            doctor_phone,
+            contact: clinic_contact(&db),
             diagnosis,
             content: content_final,
         };
@@ -7412,7 +7493,8 @@ pub fn run() {
             migration_undo,
             patient_safety,
             patient_allergies_set,
-            protocol_list
+            protocol_list,
+            protocol_set
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

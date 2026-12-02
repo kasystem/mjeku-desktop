@@ -41,6 +41,15 @@ pub struct InvoicePdfData {
     pub non_fiscal_total: f64,
 }
 
+/// Fundi i raportit dhe i recetës.
+#[derive(Debug, Clone, Default)]
+pub struct ClinicContact {
+    pub phone: String,
+    pub address: String,
+    pub business_no: String,
+    pub email: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct VisitPdfData {
     /// 2026-11-30 (pronari): "Raport mjekësor bëje A5 të lejuar" — "a5" e zvogëlon faqen A4 në A5 (e njëjta proporcion).
@@ -51,6 +60,14 @@ pub struct VisitPdfData {
     pub visit_id: String,
     pub protocol_no: Option<String>,
     pub client_allergies: Option<String>,
+    pub client_gender: Option<String>,
+    pub doctor_title: Option<String>,
+    pub doctor_specialty: Option<String>,
+    pub doctor_phone: Option<String>,
+    pub ekg: Option<String>,
+    pub eho: Option<String>,
+    pub others: Option<String>,
+    pub contact: ClinicContact,
     pub date: Option<String>,
     pub visit_time: Option<String>,
     pub status: String,
@@ -886,433 +903,342 @@ pub fn render_invoice_pdf(data: &InvoicePdfData) -> anyhow::Result<Vec<u8>> {
 
 // ─── Visit PDF ────────────────────────────────────────────────────────────────
 
-pub fn render_visit_pdf(data: &VisitPdfData) -> anyhow::Result<Vec<u8>> {
-    let a5 = data.page_format.trim().eq_ignore_ascii_case("a5");
-    let (doc, page1, layer1) = if a5 {
-        PdfDocument::new("Vizite", Mm(148.0), Mm(210.0), "Layer 1")
-    } else {
-        PdfDocument::new("Vizite", Mm(PAGE_W), Mm(PAGE_H), "Layer 1")
-    };
-    let font = doc
-        .add_builtin_font(BuiltinFont::Helvetica)
-        .context("font")?;
-    let font_b = doc
-        .add_builtin_font(BuiltinFont::HelveticaBold)
-        .context("font bold")?;
+/// Gjerësia e përafërt (mm) e Helvetica-s sipas shkronjës; pak mbi realen që teksti të mos dalë nga faqja.
+fn text_w(text: &str, size_pt: f32) -> f32 {
+    let em: f32 = text
+        .chars()
+        .map(|ch| match ch {
+            'i' | 'l' | 'j' | 'I' | '.' | ',' | ':' | ';' | '\'' | '|' | '!' => 0.28,
+            ' ' | 't' | 'f' | 'r' | '(' | ')' | '/' | '-' => 0.34,
+            'm' | 'w' | 'M' | 'W' | '%' | '@' => 0.90,
+            ch if ch.is_uppercase() => 0.72,
+            _ => 0.56,
+        })
+        .sum();
+    em * size_pt * 0.3528
+}
 
-    let mut page = page1;
-    let mut layer = doc.get_page(page).get_layer(layer1);
-    if a5 {
-        // A4 → A5: e gjithë faqja zvogëlohet njëlloj (148/210), pa ndryshuar paraqitjen.
-        layer.set_ctm(printpdf::CurTransMat::Scale(148.0 / 210.0, 148.0 / 210.0));
-    }
-
-    let date_str = fmt_date(opt(&data.date));
-    let time_str = opt(&data.visit_time).to_string();
-    let id_disp = clamp_text(&data.visit_id, 14);
-    let meta2 = if time_str.is_empty() {
-        format!("Data: {}", date_str)
-    } else {
-        format!("Data: {}  {}", date_str, time_str)
-    };
-    let doc_name = opt(&data.doctor_name);
-    let subtitle = if doc_name.is_empty() {
-        data.clinic_name.clone()
-    } else {
-        format!("{}  |  Dr. {}", data.clinic_name, doc_name)
-    };
-
-    let mut y = render_header(
-        &layer,
-        &font,
-        &font_b,
-        "RAPORT VIZITE",
-        &subtitle,
-        &format!("Nr. {}", id_disp),
-        &meta2,
-        data.header_png.as_deref(),
-        data.logo_png.as_deref(),
-    );
-
-    // ── Two-column: patient + visit meta ───────────────────────────────────
-    let mid = ML + CW * 0.52;
-
-    ctxt_l(
-        &layer,
-        &font_b,
-        ML,
-        y,
-        "Te dhenat e pacientit",
-        9.5,
-        c_navy_text(),
-    );
-    ctxt_l(
-        &layer,
-        &font_b,
-        mid,
-        y,
-        "Detajet e vizites",
-        9.5,
-        c_navy_text(),
-    );
-    y -= LH;
-
-    let mut left_y = y;
-    let mut right_y = y;
-
-    {
-        let addr = opt(&data.client_address);
-        let city = opt(&data.client_city);
-        let combined = if addr.is_empty() {
-            city.to_string()
-        } else if city.is_empty() {
-            addr.to_string()
-        } else {
-            format!("{}, {}", addr, city)
-        };
-        if !combined.is_empty() {
-            info_row(
-                &layer,
-                &font,
-                ML,
-                left_y,
-                "Adresa",
-                &clamp_text(&combined, 32),
-                17.0,
-            );
-            left_y -= LH - 0.5;
-        }
-    }
-    for (label, value) in &[
-        ("Emri", data.client_name.as_str()),
-        ("Kodi", opt(&data.client_code)),
-        ("Lindje", &fmt_date(opt(&data.client_dob))),
-        ("Tel", opt(&data.client_phone)),
-        ("Email", opt(&data.client_email)),
-    ] {
-        if value.is_empty() || *value == "-" {
-            continue;
-        }
-        info_row(&layer, &font, ML, left_y, label, value, 17.0);
-        left_y -= LH - 0.5;
-    }
-
-    for (label, value) in &[
-        ("Protokolli", opt(&data.protocol_no)),
-        ("Nr. Vizites", id_disp.as_str()),
-        ("Data", date_str.as_str()),
-        ("Ora", time_str.as_str()),
-        ("Statusi", data.status.as_str()),
-        ("Mjeku", opt(&data.doctor_name)),
-        ("Klinika", data.clinic_name.as_str()),
-    ] {
-        if value.is_empty() {
-            continue;
-        }
-        info_row(&layer, &font, mid, right_y, label, value, 23.0);
-        right_y -= LH - 0.5;
-    }
-
-    let allergies = clamp_text(opt(&data.client_allergies), 90);
-    if !allergies.trim().is_empty() {
-        y = left_y.min(right_y);
-        info_row(&layer, &font_b, ML, y, "Alergjite", &allergies, 17.0);
-        left_y = y - LH;
-    }
-    y = left_y.min(right_y) - 5.0;
-
-    // ── Vital signs ────────────────────────────────────────────────────────
-    let mut vital_pairs: Vec<(String, String)> = Vec::new();
-    for (label, val_opt, unit_opt) in &[
-        ("Pesha", &data.body_weight, &data.body_weight_unit),
-        ("Gjatesia", &data.body_height, &data.body_height_unit),
-        (
-            "Perimetri i kokes",
-            &data.head_circumference,
-            &data.head_circumference_unit,
-        ),
-        (
-            "Temperatura",
-            &data.body_temperature,
-            &data.body_temperature_unit,
-        ),
-        ("Oksigjeni", &data.blood_oxygen, &data.blood_oxygen_unit),
-        ("Glicemia", &data.glycemia, &data.glycemia_unit),
-        ("Pulsi", &data.pulse, &data.pulse_unit),
-    ] {
-        let v = opt(val_opt).trim();
-        if v.is_empty() {
-            continue;
-        }
-        let u = opt(unit_opt).trim();
-        vital_pairs.push((
-            label.to_string(),
-            if u.is_empty() {
-                v.to_string()
-            } else {
-                format!("{} {}", v, u)
-            },
-        ));
-    }
-    if let Some(bmi) = &data.bmi {
-        let b = bmi.trim();
-        if !b.is_empty() {
-            vital_pairs.push(("BMI".to_string(), b.to_string()));
-        }
-    }
-    {
-        let bp_s = opt(&data.blood_pressure_systolic);
-        let bp_d = opt(&data.blood_pressure_diastolic);
-        if !bp_s.is_empty() || !bp_d.is_empty() {
-            let mut v = format!(
-                "{}/{}",
-                if bp_s.is_empty() { "-" } else { bp_s },
-                if bp_d.is_empty() { "-" } else { bp_d }
-            );
-            let u = opt(&data.blood_pressure_unit);
-            if !u.is_empty() {
-                v.push(' ');
-                v.push_str(u);
+/// Thyen tekstin në rreshta që zënë `width` mm; fjalët shumë të gjata priten.
+fn wrap_text(text: &str, width: f32, size_pt: f32) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in text.lines() {
+        let mut line = String::new();
+        for word in raw.split_whitespace() {
+            let candidate = if line.is_empty() { word.to_string() } else { format!("{line} {word}") };
+            if text_w(&candidate, size_pt) <= width {
+                line = candidate;
+                continue;
             }
-            vital_pairs.push(("Tensioni arterial".to_string(), v));
+            if !line.is_empty() {
+                out.push(std::mem::take(&mut line));
+            }
+            for ch in word.chars() {
+                if !line.is_empty() && text_w(&format!("{line}{ch}"), size_pt) > width {
+                    out.push(std::mem::take(&mut line));
+                }
+                line.push(ch);
+            }
+        }
+        if !line.is_empty() {
+            out.push(line);
         }
     }
+    out
+}
 
-    if !vital_pairs.is_empty() {
-        check_y(&doc, &mut page, &mut layer, &mut y, LH * 3.0);
-        hline(&layer, ML, CR, y, 1.2, c_navy());
-        y -= LH + 1.0;
-        ctxt_l(
-            &layer,
-            &font_b,
-            ML,
-            y,
-            "Parametrat klinike",
-            9.5,
-            c_navy_text(),
-        );
-        y -= LH;
+fn vline(layer: &PdfLayerReference, x: f32, y1: f32, y2: f32, thickness: f32, color: Color) {
+    layer.save_graphics_state();
+    layer.set_outline_color(color);
+    layer.set_outline_thickness(thickness);
+    layer.add_line(Line {
+        points: vec![(Point::new(Mm(x), Mm(y1)), false), (Point::new(Mm(x), Mm(y2)), false)],
+        is_closed: false,
+    });
+    layer.restore_graphics_state();
+}
 
-        let col_x = [ML, mid];
-        let mut ys = [y, y];
-        let mut col = 0usize;
-        for (label, value) in &vital_pairs {
-            check_y(&doc, &mut page, &mut layer, &mut ys[col], LH);
-            ctxt_l(
-                &layer,
-                &font,
-                col_x[col],
-                ys[col],
-                &format!("{}:", label),
-                8.5,
-                c_label(),
-            );
-            txt_l(&layer, &font, col_x[col] + 28.0, ys[col], value, 8.5);
-            ys[col] -= LH - 0.5;
-            col = 1 - col;
-        }
-        y = ys[0].min(ys[1]) - 3.0;
+fn with_unit(v: &Option<String>, u: &Option<String>) -> String {
+    match (opt(v), opt(u)) {
+        ("", _) => String::new(),
+        (v, "") => v.to_string(),
+        (v, u) => format!("{v} {u}"),
     }
+}
 
-    // ── Clinical text sections ─────────────────────────────────────────────
-    let sections: Vec<(&str, &Option<String>)> = vec![
-        ("Ankesat", &data.complaints),
-        ("Shenime shtese", &data.additional_notes),
-        ("Kontrollat", &data.controls),
-        ("Verejtjet", &data.remarks),
-        ("Analizat", &data.analyses),
-        ("Keshillat", &data.advice),
-        ("Terapite", &data.therapies),
-        ("Diagnoza", &data.diagnosis),
-        ("Ekzaminimet", &data.examinations),
-        ("Shenime vizite", &data.notes),
+pub fn render_visit_pdf(data: &VisitPdfData) -> anyhow::Result<Vec<u8>> {
+    // Pamja sipas formularëve të poliklinikave (pronari 2026-12-03): të dhënat e pacientit, tabela e parametrave
+    // (edhe EKG / Tjera / Alergjia), seksionet majtas-djathtas, nënshkrimi i mjekut dhe kontakti i klinikës.
+    let a5 = data.page_format.trim().eq_ignore_ascii_case("a5");
+    let (page_w, page_h) = if a5 { (148.0, 210.0) } else { (PAGE_W, PAGE_H) };
+    let (doc, page1, layer1) = PdfDocument::new("Vizite", Mm(page_w), Mm(page_h), "Layer 1");
+    let font = doc.add_builtin_font(BuiltinFont::Helvetica).context("font")?;
+    let font_b = doc.add_builtin_font(BuiltinFont::HelveticaBold).context("font bold")?;
+    let mut layer = doc.get_page(page1).get_layer(layer1);
+    // A4 → A5: e gjithë faqja zvogëlohet njëlloj (148/210), pa ndryshuar paraqitjen.
+    let scale = |l: &PdfLayerReference| {
+        if a5 {
+            l.set_ctm(printpdf::CurTransMat::Scale(148.0 / 210.0, 148.0 / 210.0));
+        }
+    };
+    scale(&layer);
+    const BOTTOM: f32 = 30.0;
+    let footer = |l: &PdfLayerReference| {
+        hline(l, ML, CR, 20.0, 0.5, c_gray_mid());
+        txt_l(l, &font, ML, 22.5, &clamp_text(&data.contact.phone, 50), 8.5);
+        txt_l(l, &font, ML, 15.0, &clamp_text(&data.contact.address, 60), 8.5);
+        for (y, t) in [(22.5, &data.contact.business_no), (15.0, &data.contact.email)] {
+            txt_l(l, &font, ML + CW * 0.62, y, &clamp_text(t, 40), 8.5);
+        }
+    };
+    let turn = |layer: &mut PdfLayerReference, y: &mut f32, needed: f32| {
+        if *y - needed < BOTTOM {
+            let (p, l) = doc.add_page(Mm(page_w), Mm(page_h), "Layer");
+            *layer = doc.get_page(p).get_layer(l);
+            scale(layer);
+            footer(layer);
+            *y = PAGE_H - 18.0;
+        }
+    };
+    footer(&layer);
+
+    // ── Koka ───────────────────────────────────────────────────────────────
+    let mut y = PAGE_H - 12.0;
+    if let Some(bytes) = &data.header_png {
+        place_png(&layer, bytes, ML, y - 40.0, CW, 40.0);
+        y -= 47.0;
+    } else {
+        if let Some(bytes) = &data.logo_png {
+            place_png(&layer, bytes, ML, y - 26.0, CW, 26.0);
+            y -= 33.0;
+        } else {
+            y -= 6.0;
+        }
+        let sz = 17.0;
+        let x = ML + ((CW - text_w(&data.clinic_name, sz)) / 2.0).max(0.0);
+        txt_l(&layer, &font_b, x, y, &data.clinic_name, sz);
+        y -= 5.0;
+    }
+    hline(&layer, ML, CR, y, 0.8, c_gray_mid());
+    y -= 7.0;
+
+    // ── Pacienti ───────────────────────────────────────────────────────────
+    let mid = ML + CW * 0.58;
+    let dob = fmt_date(opt(&data.client_dob));
+    let address = [opt(&data.client_address), opt(&data.client_city)]
+        .iter()
+        .filter(|x| !x.is_empty())
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(", ");
+    let date = {
+        let d = fmt_date(opt(&data.date));
+        match opt(&data.visit_time) {
+            "" => d,
+            t => format!("{d}  {t}"),
+        }
+    };
+    let mut right: Vec<(&str, String)> = vec![
+        ("Data e vizites", date),
+        ("Gjinia", opt(&data.client_gender).to_string()),
+        ("Telefoni", opt(&data.client_phone).to_string()),
+        ("ID", opt(&data.client_code).to_string()),
     ];
+    if !opt(&data.protocol_no).is_empty() {
+        right.push(("Nr. i protokollit", opt(&data.protocol_no).to_string()));
+    }
+    let left: Vec<(&str, String)> = vec![
+        ("Emri dhe mbiemri", data.client_name.clone()),
+        ("Datelindja", if dob == "-" { String::new() } else { dob }),
+        ("Adresa", address),
+    ];
+    let top = y;
+    let put = |x: f32, width: f32, rows: &[(&str, String)]| -> f32 {
+        let mut yy = top;
+        for (label, value) in rows {
+            let label = format!("{label}:");
+            let lw = text_w(&label, 9.5) + 2.5;
+            txt_l(&layer, &font_b, x, yy, &label, 9.5);
+            for (i, t) in wrap_text(value, width - lw, 9.5).iter().enumerate() {
+                if i > 0 {
+                    yy -= 4.5;
+                }
+                txt_l(&layer, &font, x + lw, yy, t, 9.5);
+            }
+            yy -= 6.0;
+        }
+        yy
+    };
+    let ly = put(ML, mid - ML - 4.0, &left);
+    let ry = put(mid, CR - mid, &right);
+    y = ly.min(ry) + 2.0;
+    hline(&layer, ML, CR, y, 0.8, c_gray_mid());
+    y -= 5.0;
 
-    let has_sections = sections.iter().any(|(_, v)| !opt(v).is_empty());
+    // ── Parametrat: tabela gjithmonë e plotë; teksti i gjatë thyhet brenda kutisë ──
+    let bp = match (opt(&data.blood_pressure_systolic), opt(&data.blood_pressure_diastolic)) {
+        ("", "") => String::new(),
+        (s, d) => format!(
+            "{}/{} {}",
+            if s.is_empty() { "-" } else { s },
+            if d.is_empty() { "-" } else { d },
+            opt(&data.blood_pressure_unit)
+        ),
+    };
+    let grid: [[(&str, String); 3]; 4] = [
+        [
+            ("Pesha", with_unit(&data.body_weight, &data.body_weight_unit)),
+            ("Gjatesia", with_unit(&data.body_height, &data.body_height_unit)),
+            ("Perimetri i kokes", with_unit(&data.head_circumference, &data.head_circumference_unit)),
+        ],
+        [
+            ("Pulsi", with_unit(&data.pulse, &data.pulse_unit)),
+            ("Glicemia", with_unit(&data.glycemia, &data.glycemia_unit)),
+            ("Oksigjeni ne gjak", with_unit(&data.blood_oxygen, &data.blood_oxygen_unit)),
+        ],
+        [
+            ("Temperatura", with_unit(&data.body_temperature, &data.body_temperature_unit)),
+            ("Indeksi i mases trupore", opt(&data.bmi).to_string()),
+            ("Tensioni arterial", bp),
+        ],
+        [
+            ("EKG", opt(&data.ekg).to_string()),
+            ("Tjera", opt(&data.others).to_string()),
+            ("Alergjia", opt(&data.client_allergies).to_string()),
+        ],
+    ];
+    let cw3 = CW / 3.0;
+    // EKG/Tjera shumë të gjata dalin si seksion i plotë; alergjia kurrë nuk pritet.
+    let mut long_notes: Vec<(&str, String)> = Vec::new();
+    for row in &grid {
+        let mut cells: Vec<Vec<String>> = Vec::new();
+        for (label, value) in row {
+            let mut lines = wrap_text(&format!("{label}: {value}"), cw3 - 4.0, 8.5);
+            if lines.len() > 4 && matches!(*label, "EKG" | "Tjera") {
+                long_notes.push((*label, value.clone()));
+                lines = vec![format!("{label}: shih me poshte")];
+            }
+            cells.push(lines);
+        }
+        let n = cells.iter().map(|x| x.len()).max().unwrap_or(1).max(1);
+        let h = n as f32 * 4.2 + 2.2;
+        turn(&mut layer, &mut y, h);
+        hline(&layer, ML, CR, y, 0.5, c_gray_mid());
+        hline(&layer, ML, CR, y - h, 0.5, c_gray_mid());
+        for i in 0..4 {
+            vline(&layer, ML + cw3 * i as f32, y, y - h, 0.5, c_gray_mid());
+        }
+        for (i, lines) in cells.iter().enumerate() {
+            let alert = row[i].0 == "Alergjia" && !row[i].1.is_empty();
+            for (j, t) in lines.iter().enumerate() {
+                txt_l(
+                    &layer,
+                    if alert { &font_b } else { &font },
+                    ML + cw3 * i as f32 + 2.0,
+                    y - 4.4 - j as f32 * 4.2,
+                    t,
+                    8.5,
+                );
+            }
+        }
+        y -= h;
+    }
+    y -= 9.0;
 
-    if has_sections {
-        check_y(&doc, &mut page, &mut layer, &mut y, LH * 2.0);
-        hline(&layer, ML, CR, y, 1.2, c_navy());
-        y -= LH + 1.0;
-        ctxt_l(
-            &layer,
-            &font_b,
-            ML,
-            y,
-            "Informacioni klinik",
-            9.5,
-            c_navy_text(),
-        );
-        y -= LH;
+    // ── Titulli + seksionet ────────────────────────────────────────────────
+    turn(&mut layer, &mut y, 18.0);
+    let title = "RAPORT SPECIALISTIK";
+    txt_l(&layer, &font_b, ML + (CW - text_w(title, 12.0)) / 2.0, y, title, 12.0);
+    y -= 9.0;
+    let mut sections: Vec<(&str, &str)> = vec![
+        ("Ankesat", opt(&data.complaints)),
+        ("Ekzaminimet", opt(&data.examinations)),
+    ];
+    for (l, t) in &long_notes {
+        sections.push((*l, t.as_str()));
+    }
+    sections.extend([
+        ("EHO", opt(&data.eho)),
+        ("Diagnozat", opt(&data.diagnosis)),
+        ("Terapia", opt(&data.therapies)),
+        ("Keshillat", opt(&data.advice)),
+        ("Analizat dhe ekzaminimet", opt(&data.analyses)),
+        ("Kontrollat", opt(&data.controls)),
+        ("Verejtjet", opt(&data.remarks)),
+        ("Shenime shtese", opt(&data.additional_notes)),
+        ("Shenime", opt(&data.notes)),
+    ]);
+    let lx = ML + 2.0;
+    let tx = ML + 36.0;
+    for (label, text) in sections.into_iter().filter(|(_, t)| !t.is_empty()) {
+        let labels = wrap_text(label, 32.0, 10.0);
+        let lines = wrap_text(text, CR - tx, 10.0);
+        turn(&mut layer, &mut y, (labels.len().max(2) as f32) * 5.0);
+        let start = y;
+        for (i, t) in labels.iter().enumerate() {
+            ctxt_l(&layer, &font_b, lx, start - i as f32 * 5.0, t, 10.0, c_gray_text());
+        }
+        for t in &lines {
+            turn(&mut layer, &mut y, 5.0);
+            txt_l(&layer, &font, tx, y, t, 10.0);
+            y -= 5.0;
+        }
+        if lines.len() < labels.len() {
+            y = start - labels.len() as f32 * 5.0;
+        }
+        y -= 3.0;
     }
 
-    for (title, content) in &sections {
-        let text = opt(content);
-        if text.is_empty() {
-            continue;
+    // ── Procedurat (kur ka) ────────────────────────────────────────────────
+    if !data.lines.is_empty() {
+        turn(&mut layer, &mut y, 20.0);
+        hline(&layer, ML, CR, y, 0.5, c_gray_mid());
+        y -= 6.0;
+        txt_l(&layer, &font_b, lx, y, "Procedurat", 10.0);
+        y -= 6.0;
+        for ln in &data.lines {
+            let tooth = ln.tooth.as_deref().unwrap_or("").trim();
+            let desc = if tooth.is_empty() { ln.title.clone() } else { format!("Dh.{tooth} - {}", ln.title) };
+            let price = format!("{} x {} = {} EUR", money(ln.qty), money(ln.unit_price), money(ln.qty * ln.unit_price));
+            for (i, t) in wrap_text(&desc, CW - 62.0, 9.0).iter().enumerate() {
+                turn(&mut layer, &mut y, 5.0);
+                txt_l(&layer, &font, lx, y, t, 9.0);
+                if i == 0 {
+                    txt_l(&layer, &font, CR - text_w(&price, 9.0), y, &price, 9.0);
+                }
+                y -= 5.0;
+            }
         }
+        let total = format!("Totali: {} EUR", money(data.total));
+        turn(&mut layer, &mut y, 6.0);
+        txt_l(&layer, &font_b, CR - text_w(&total, 10.0), y - 1.0, &total, 10.0);
+        y -= 8.0;
+    }
 
-        check_y(&doc, &mut page, &mut layer, &mut y, LH * 2.5);
-        fill_rect(&layer, ML, y - 1.2, CW, LH, c_total_box());
-        ctxt_l(
-            &layer,
-            &font_b,
-            ML + 2.0,
-            y + 0.8,
-            title,
-            9.0,
-            c_navy_text(),
-        );
-        y -= LH + 1.0;
-
-        for line in text.lines() {
-            let t = line.trim();
+    // ── Nënshkrimi i mjekut ────────────────────────────────────────────────
+    let name = opt(&data.doctor_name);
+    if !name.is_empty() {
+        turn(&mut layer, &mut y, 22.0);
+        let who = doctor_line(opt(&data.doctor_title), name);
+        let mut yy = (y - 10.0).min(46.0);
+        hline(&layer, CR - 62.0, CR, yy + 5.0, 0.4, c_gray_mid());
+        for (i, t) in [who.as_str(), opt(&data.doctor_specialty), opt(&data.doctor_phone)].iter().enumerate() {
             if t.is_empty() {
                 continue;
             }
-            check_y(&doc, &mut page, &mut layer, &mut y, LH);
-            txt_l(&layer, &font, ML + 3.0, y, t, 9.0);
-            y -= LH - 0.5;
+            let t = clamp_text(t, 44);
+            txt_l(&layer, if i == 0 { &font_b } else { &font }, CR - text_w(&t, 9.0), yy, &t, 9.0);
+            yy -= 4.6;
         }
-        y -= 2.0;
     }
-
-    // ── Procedures table ───────────────────────────────────────────────────
-    if !data.lines.is_empty() {
-        check_y(&doc, &mut page, &mut layer, &mut y, LH * 5.0);
-        hline(&layer, ML, CR, y, 1.2, c_navy());
-        y -= LH + 1.0;
-        ctxt_l(
-            &layer,
-            &font_b,
-            ML,
-            y,
-            "Procedurat e vizites",
-            9.5,
-            c_navy_text(),
-        );
-        y -= LH + 1.0;
-
-        let row_h = 7.5_f32;
-        fill_rect(&layer, ML, y, CW, row_h, c_hdr_row());
-        hline(&layer, ML, CR, y + row_h, 0.5, c_gray_mid());
-        let th_y = y + 2.2;
-        ctxt_r(&layer, &font_b, T_NR_R, th_y, "Nr", 8.5, c_navy_text());
-        ctxt_l(
-            &layer,
-            &font_b,
-            T_DESC_L,
-            th_y,
-            "Procedura",
-            8.5,
-            c_navy_text(),
-        );
-        ctxt_r(&layer, &font_b, T_QTY_R, th_y, "Sasia", 8.5, c_navy_text());
-        ctxt_r(
-            &layer,
-            &font_b,
-            T_PRICE_R,
-            th_y,
-            "Cmimi",
-            8.5,
-            c_navy_text(),
-        );
-        ctxt_c(
-            &layer,
-            &font_b,
-            T_VAT_L,
-            T_VAT_R,
-            th_y,
-            "Fiskal",
-            8.5,
-            c_navy_text(),
-        );
-        ctxt_r(&layer, &font_b, T_TOT_R, th_y, "Totali", 8.5, c_navy_text());
-        y -= 1.5;
-
-        let mut total = 0.0_f64;
-        for (idx, ln) in data.lines.iter().enumerate() {
-            check_y(&doc, &mut page, &mut layer, &mut y, LH + 4.0);
-            y -= LH;
-            let tooth = ln.tooth.as_deref().unwrap_or("").trim();
-            let desc = if tooth.is_empty() {
-                clamp_text(&ln.title, 50)
-            } else {
-                clamp_text(&format!("Dh.{} - {}", tooth, ln.title), 50)
-            };
-            let sub = ln.qty * ln.unit_price;
-            total += sub;
-            if idx % 2 == 1 {
-                fill_rect(&layer, ML, y - 1.5, CW, LH, c_row_alt());
-            }
-            txt_r(&layer, &font, T_NR_R, y, &(idx + 1).to_string(), 9.0);
-            txt_l(&layer, &font, T_DESC_L, y, &desc, 9.0);
-            txt_r(&layer, &font, T_QTY_R, y, &money(ln.qty), 9.0);
-            txt_r(&layer, &font, T_PRICE_R, y, &money(ln.unit_price), 9.0);
-            txt_c(
-                &layer,
-                &font,
-                T_VAT_L,
-                T_VAT_R,
-                y,
-                if ln.fiscal { "Po" } else { "Jo" },
-                9.0,
-            );
-            txt_r(
-                &layer,
-                &font,
-                T_TOT_R,
-                y,
-                &format!("{} EUR", money(sub)),
-                9.0,
-            );
-            hline(&layer, ML, CR, y - 2.0, 0.2, c_gray_light());
-        }
-
-        y -= 5.0;
-        check_y(&doc, &mut page, &mut layer, &mut y, 20.0);
-        hline(&layer, ML, CR, y, 1.2, c_navy());
-        y -= LH + 1.0;
-
-        let box_h = 11.0_f32;
-        fill_rect(&layer, ML, y - box_h + 3.5, CW, box_h, c_navy());
-        ctxt_l(
-            &layer,
-            &font_b,
-            ML + 4.0,
-            y - box_h + 7.0,
-            "TOTALI I PROCEDURAVE",
-            10.0,
-            c_white(),
-        );
-        ctxt_r(
-            &layer,
-            &font_b,
-            CR - 4.0,
-            y - box_h + 6.5,
-            &format!("{} EUR", money(total)),
-            12.5,
-            c_white(),
-        );
-    }
-
-    // ── Footer ─────────────────────────────────────────────────────────────
-    hline(&layer, ML, CR, 17.5, 0.4, c_gray_light());
-    ctxt_c(
-        &layer,
-        &font,
-        ML,
-        CR,
-        12.0,
-        &format!(
-            "Mjeku  |  {}  |  PROGRAMERI MJEKU  www.programeri.net",
-            date_str
-        ),
-        7.5,
-        c_gray_text(),
-    );
 
     save_pdf(doc)
+}
+
+/// "Dr." vetëm një herë, edhe kur emri ose titulli e ka vetë.
+fn doctor_line(title: &str, name: &str) -> String {
+    let has_dr = name.to_lowercase().starts_with("dr") || title.to_lowercase().contains("dr");
+    let title = if title.is_empty() { String::new() } else { format!("{title} ") };
+    format!("{title}{}{name}", if has_dr { "" } else { "Dr. " })
 }
 
 // ─── Offer PDF ────────────────────────────────────────────────────────────────
@@ -1766,6 +1692,14 @@ mod tests {
             visit_id: "V-2026-0198".to_string(),
             protocol_no: Some("0120/2026".to_string()),
             client_allergies: Some("Penicilinë".to_string()),
+            client_gender: Some("F".to_string()),
+            doctor_title: None,
+            doctor_specialty: Some("Stomatolog".to_string()),
+            doctor_phone: Some("+383 44 000 000".to_string()),
+            ekg: Some("Ritem sinusal".to_string()),
+            eho: None,
+            others: None,
+            contact: ClinicContact { phone: "+383 44 111 111".into(), address: "Rr. Test 1, Prizren".into(), business_no: "810000000".into(), email: "test@example.com".into() },
             date: Some("2026-06-27".to_string()),
             visit_time: Some("10:30".to_string()),
             status: "Final".to_string(),
@@ -1818,6 +1752,37 @@ mod tests {
             total: 90.0,
         };
         let pdf = render_visit_pdf(&data).expect("render visit");
+        let mut long = data.clone();
+        long.page_format = "a5".into();
+        long.client_allergies = Some("Penicilinë, ibuprofen, aspirinë, fara, pluhur, polen, mjaltë, vezë, qumësht, peshk, arra dhe kikirikë; reagim i rëndë".into());
+        long.ekg = Some("Ritëm sinusal i rregullt, pa ndryshime të segmentit ST. ".repeat(8));
+        long.complaints = Some("Dhimbje e shpinës pas lëndimit që 3-4 ditë, përkeqësohet gjatë lëvizjes. ".repeat(30));
+        long.examinations = Some("Në prekje reagon pak në dhimbje. ".repeat(60));
+        long.logo_png = None;
+        let long_pdf = render_visit_pdf(&long).expect("render long visit");
+        let rc = PrescriptionPdfData {
+            clinic_name: "Klinika Test".into(), logo_png: None, format: "a5".into(), kind: "recete".into(), doc_title: None,
+            number: Some("RC-2026-1-0001".into()), date: "2026-12-03".into(), doctor_name: Some("Artan Krasniqi".into()), doctor_title: None,
+            doctor_specialty: Some("Spec. i mjekësisë familjare".into()), doctor_phone: Some("+383 44 000 000".into()),
+            client_name: Some("Pacient Test".into()), client_dob: Some("1968-01-01".into()), client_code: Some("002091".into()),
+            client_address: Some("Rr. Test, Prizren".into()), client_gender: Some("M".into()), client_phone: Some("044".into()),
+            client_allergies: long.client_allergies.clone(), vitals: Some("Tensioni arterial: 160/80 mmHg; Pulsi: 72 bpm; EKG: ritëm sinusal".into()),
+            protocol_no: Some("1204/26".into()), contact: data.contact.clone(),
+            diagnosis: Some("St post Laesio traumatica reg infrascapular lat sin".into()),
+            content: Some((1..=24).map(|i| format!("Barna nr {i} tbl. 600mg 2x1 pas buke 30 min, e shoqëruar me shumë ujë dhe pa alkool")).collect::<Vec<_>>().join("\n")),
+        };
+        for f in ["a4", "a5", "80", "58"] {
+            let mut x = rc.clone();
+            x.format = f.into();
+            let out = render_prescription_pdf(&x).expect("render prescription");
+            if let Ok(dir) = std::env::var("MJEKU_PDF_DIR") {
+                std::fs::write(format!("{dir}/receta-{f}.pdf"), &out).unwrap();
+            }
+        }
+        if let Ok(dir) = std::env::var("MJEKU_PDF_DIR") {
+            std::fs::write(format!("{dir}/raport.pdf"), &pdf).unwrap();
+            std::fs::write(format!("{dir}/raport-a5.pdf"), &long_pdf).unwrap();
+        }
         // Portable across Windows accounts, macOS and CI: no hardcoded output path.
         assert!(pdf.starts_with(b"%PDF-"), "visit is not a PDF document");
         assert!(
@@ -1845,6 +1810,14 @@ pub struct PrescriptionPdfData {
     pub client_name: Option<String>,
     pub client_dob: Option<String>,
     pub client_code: Option<String>,
+    pub client_address: Option<String>,
+    pub client_gender: Option<String>,
+    pub client_phone: Option<String>,
+    pub client_allergies: Option<String>,
+    pub vitals: Option<String>, // "Tensioni arterial: 160/80 mmHg; EKG: ..."
+    pub protocol_no: Option<String>,
+    pub doctor_phone: Option<String>,
+    pub contact: ClinicContact,
     pub diagnosis: Option<String>,
     pub content: Option<String>, // rreshtat e recetes / teksti i udhezimit; bosh => vija
 }
@@ -1887,7 +1860,7 @@ pub fn render_prescription_pdf(data: &PrescriptionPdfData) -> anyhow::Result<Vec
     let font_b = doc
         .add_builtin_font(BuiltinFont::HelveticaBold)
         .context("font bold")?;
-    let layer = doc.get_page(page1).get_layer(layer1);
+    let mut layer = doc.get_page(page1).get_layer(layer1);
 
     let mut y = ph - (if is_thermal { 6.0 } else { 12.0 });
 
@@ -1926,7 +1899,7 @@ pub fn render_prescription_pdf(data: &PrescriptionPdfData) -> anyhow::Result<Vec
     ctxt_l(
         &layer,
         &font_b,
-        center_x(pw, &title_text, t_sz),
+        ((pw - text_w(&title_text, t_sz) * 0.95) / 2.0).max(ml),
         y,
         &title_text,
         t_sz,
@@ -2001,31 +1974,38 @@ pub fn render_prescription_pdf(data: &PrescriptionPdfData) -> anyhow::Result<Vec
     }
     y -= lh + 1.0;
 
-    if data.kind != "udhezim" {
-        ctxt_l(&layer, &font, ml, y, "Diagnoza:", base_sz - 1.0, c_label());
-        let gx = ml + (if is_thermal { 14.0 } else { 19.0 });
-        let diag = opt(&data.diagnosis).trim().to_string();
-        if diag.is_empty() {
-            hline(&layer, gx, cr, y - 1.0, 0.4, c_label());
-            y -= lh + 1.0;
-        } else {
-            let mut first = true;
-            for line in diag.lines().take(2) {
-                let x = if first { gx } else { ml };
-                txt_l(
-                    &layer,
-                    &font,
-                    x,
-                    y,
-                    &clamp_text(line, if is_thermal { 26 } else { 80 }),
-                    base_sz,
-                );
-                y -= lh;
-                first = false;
-            }
-        }
+    // Rreshtat tjerë të pacientit; alergjia gjithmonë e plotë (nuk pritet).
+    let bottom: f32 = if is_thermal { 34.0 } else { 52.0 };
+    let mut info: Vec<(&str, &str, bool)> = Vec::new();
+    if !is_thermal {
+        info.push(("Adresa", opt(&data.client_address), false));
+        info.push(("Gjinia", opt(&data.client_gender), false));
+        info.push(("Telefoni", opt(&data.client_phone), false));
     }
-    y -= 2.0;
+    info.push(("Nr. i protokollit", opt(&data.protocol_no), false));
+    info.push(("Alergjia", opt(&data.client_allergies), true));
+    if !is_thermal {
+        info.push(("Parametrat", opt(&data.vitals), false));
+    }
+    if data.kind != "udhezim" {
+        info.push(("Diagnoza", opt(&data.diagnosis), false));
+    }
+    for (label, value, bold) in info.into_iter().filter(|(l, v, _)| !v.is_empty() || *l == "Diagnoza") {
+        let label = format!("{label}:");
+        let lw = text_w(&label, base_sz) + 2.0;
+        ctxt_l(&layer, &font, ml, y, &label, base_sz - 1.0, c_label());
+        if value.is_empty() {
+            hline(&layer, ml + lw, cr, y - 1.0, 0.4, c_label());
+            y -= lh;
+            continue;
+        }
+        for t in wrap_text(value, cw - lw, base_sz) {
+            txt_l(&layer, if bold { &font_b } else { &font }, ml + lw, y, &t, base_sz);
+            y -= lh - 0.8;
+        }
+        y -= 0.8;
+    }
+    y -= if is_thermal { 3.0 } else { 5.0 };
 
     // ── Permbajtja ─────────────────────────────────────────────────────────
     if data.kind != "udhezim" {
@@ -2054,71 +2034,44 @@ pub fn render_prescription_pdf(data: &PrescriptionPdfData) -> anyhow::Result<Vec
             y -= row_h;
         }
     } else {
-        // Tabela e rreshtave me sfond te alternuar te ngrohte.
-        let mut i = 0usize;
-        for line in content.lines() {
-            let t = line.trim();
-            if t.is_empty() {
-                continue;
+        // Çdo rresht thyhet dhe vazhdon në faqe të re: asnjë bar nuk lihet jashtë.
+        let recipe = data.kind != "udhezim";
+        let sz = base_sz + 0.5;
+        let tx = ml + (if !recipe { 2.0 } else if is_thermal { 7.0 } else { 10.0 });
+        let step = lh - 0.6;
+        for (i, t) in content.lines().map(str::trim).filter(|t| !t.is_empty()).enumerate() {
+            let lines = wrap_text(t, cr - 2.0 - tx, sz);
+            // Bari dhe doza rrinë bashkë në një faqe (përveç tekstit më të gjatë se vetë faqja).
+            let whole = (lines.len() as f32 * step).min(ph - bottom - 24.0);
+            for (j, t) in lines.iter().enumerate() {
+                let need = if j == 0 { whole } else { step };
+                if y - need - 2.0 < bottom {
+                    let (p, l) = doc.add_page(Mm(pw), Mm(ph), "Layer");
+                    layer = doc.get_page(p).get_layer(l);
+                    let cont = format!("{}  (vazhdim)", opt(&data.client_name));
+                    txt_l(&layer, &font_b, ml, ph - 9.0, &cont, base_sz);
+                    y = ph - 16.0;
+                }
+                if i % 2 == 0 {
+                    fill_rect(&layer, ml, y - step - 1.6, cw, step + 0.1, c_warm_pale());
+                }
+                if recipe && j == 0 {
+                    ctxt_l(&layer, &font_b, ml + 1.5, y - step, &format!("{}.", i + 1), base_sz - 1.0, c_warm());
+                }
+                txt_l(&layer, &font, tx, y - step, t, sz);
+                y -= step;
             }
-            if y < 40.0 {
-                break;
-            }
-            if i % 2 == 0 {
-                fill_rect(&layer, ml, y - row_h + 2.0, cw, row_h, c_warm_pale());
-            }
-            if data.kind != "udhezim" {
-                ctxt_l(
-                    &layer,
-                    &font_b,
-                    ml + 2.0,
-                    y - row_h / 2.0 + 2.0,
-                    &format!("{}.", i + 1),
-                    base_sz - 1.0,
-                    c_warm(),
-                );
-                txt_l(
-                    &layer,
-                    &font,
-                    ml + (if is_thermal { 7.0 } else { 10.0 }),
-                    y - row_h / 2.0 + 2.0,
-                    &clamp_text(t, if is_thermal { 26 } else { 82 }),
-                    base_sz + 0.5,
-                );
-            } else {
-                txt_l(
-                    &layer,
-                    &font,
-                    ml + 2.0,
-                    y - row_h / 2.0 + 2.0,
-                    &clamp_text(t, if is_thermal { 28 } else { 88 }),
-                    base_sz + 0.5,
-                );
-            }
-            y -= row_h;
-            i += 1;
-        }
-        // 2 vija shtese.
-        for _ in 0..2 {
-            hline(&layer, ml + 2.0, cr - 2.0, y - row_h + 3.0, 0.4, c_label());
-            y -= row_h;
+            y -= 1.8;
         }
     }
 
     // ── Fundi: mjeku + nenshkrimi + specializimi ───────────────────────────
     let sig_y: f32 = if is_thermal { 22.0 } else { 34.0 };
     let doc_name = opt(&data.doctor_name).trim().to_string();
-    let title_p = data
-        .doctor_title
-        .as_deref()
-        .map(str::trim)
-        .filter(|x| !x.is_empty())
-        .map(|t| format!("{} ", t))
-        .unwrap_or_default();
     let name_line = if doc_name.is_empty() {
         "Mjeku".to_string()
     } else {
-        format!("{}Dr. {}", title_p, doc_name)
+        doctor_line(opt(&data.doctor_title), &doc_name)
     };
     let spec = data
         .doctor_specialty
@@ -2144,7 +2097,12 @@ pub fn render_prescription_pdf(data: &PrescriptionPdfData) -> anyhow::Result<Vec
         &font,
         sx,
         sig_y - lh + 1.5,
-        if spec.is_empty() { "Nenshkrimi" } else { spec },
+        &match (spec, opt(&data.doctor_phone)) {
+            ("", "") => "Nenshkrimi".to_string(),
+            (s, "") => s.to_string(),
+            ("", p) => p.to_string(),
+            (s, p) => format!("{s}, {p}"),
+        },
         base_sz - 1.0,
         c_label(),
     );
@@ -2155,7 +2113,12 @@ pub fn render_prescription_pdf(data: &PrescriptionPdfData) -> anyhow::Result<Vec
             &font,
             ml,
             12.0,
-            &format!("{} — {}", data.clinic_name, fmt_date(&data.date)),
+            &[data.contact.phone.as_str(), data.contact.address.as_str(), data.contact.business_no.as_str(), data.contact.email.as_str()]
+                .iter()
+                .map(|x| x.trim())
+                .filter(|x| !x.is_empty())
+                .collect::<Vec<_>>()
+                .join("  |  "),
             7.0,
             c_label(),
         );

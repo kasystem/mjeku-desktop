@@ -7973,7 +7973,6 @@ impl Db {
         };
         let payload = serde_json::to_string(&row)?;
         Self::queue_replace_pending_tx(&tx, "visits", &row.id, "upsert", &payload, &now)?;
-        crate::clinical_share::assign(&tx, "visit", &row.id, row.date.as_deref())?;
         tx.commit()?;
         Ok(row)
     }
@@ -8675,11 +8674,6 @@ impl Db {
         };
         let payload = serde_json::to_string(&row)?;
         Self::queue_replace_pending_tx(&tx, "visit_items", &row.id, "upsert", &payload, &now)?;
-        let visit_date: Option<String> = tx
-            .query_row("SELECT date FROM visits WHERE id=?1", params![&row.visit_id], |r| r.get(0))
-            .optional()?
-            .flatten();
-        crate::clinical_share::assign(&tx, "action", &row.id, visit_date.as_deref())?;
         tx.commit()?;
         Ok(row)
     }
