@@ -59,6 +59,7 @@ pub struct VisitPdfData {
     pub logo_png: Option<Vec<u8>>,
     pub visit_id: String,
     pub protocol_no: Option<String>,
+    pub client_personal_no: Option<String>,
     pub client_allergies: Option<String>,
     pub client_gender: Option<String>,
     pub doctor_title: Option<String>,
@@ -1046,11 +1047,14 @@ pub fn render_visit_pdf(data: &VisitPdfData) -> anyhow::Result<Vec<u8>> {
     if !opt(&data.protocol_no).is_empty() {
         right.push(("Nr. i protokollit", opt(&data.protocol_no).to_string()));
     }
-    let left: Vec<(&str, String)> = vec![
-        ("Emri dhe mbiemri", data.client_name.clone()),
+    let mut left: Vec<(&str, String)> = vec![("Emri dhe mbiemri", data.client_name.clone())];
+    if !opt(&data.client_personal_no).is_empty() {
+        left.push(("Numri personal", opt(&data.client_personal_no).to_string()));
+    }
+    left.extend([
         ("Datelindja", if dob == "-" { String::new() } else { dob }),
         ("Adresa", address),
-    ];
+    ]);
     let top = y;
     let put = |x: f32, width: f32, rows: &[(&str, String)]| -> f32 {
         let mut yy = top;
@@ -1692,6 +1696,7 @@ mod tests {
             visit_id: "V-2026-0198".to_string(),
             protocol_no: Some("0120/2026".to_string()),
             client_allergies: Some("Penicilinë".to_string()),
+            client_personal_no: Some("1000000000".to_string()),
             client_gender: Some("F".to_string()),
             doctor_title: None,
             doctor_specialty: Some("Stomatolog".to_string()),
@@ -1765,7 +1770,7 @@ mod tests {
             number: Some("RC-2026-1-0001".into()), date: "2026-12-03".into(), doctor_name: Some("Artan Krasniqi".into()), doctor_title: None,
             doctor_specialty: Some("Spec. i mjekësisë familjare".into()), doctor_phone: Some("+383 44 000 000".into()),
             client_name: Some("Pacient Test".into()), client_dob: Some("1968-01-01".into()), client_code: Some("002091".into()),
-            client_address: Some("Rr. Test, Prizren".into()), client_gender: Some("M".into()), client_phone: Some("044".into()),
+            client_address: Some("Rr. Test, Prizren".into()), client_gender: Some("M".into()), client_phone: Some("044".into()), client_personal_no: Some("1000000000".into()),
             client_allergies: long.client_allergies.clone(), vitals: Some("Tensioni arterial: 160/80 mmHg; Pulsi: 72 bpm; EKG: ritëm sinusal".into()),
             protocol_no: Some("1204/26".into()), contact: data.contact.clone(),
             diagnosis: Some("St post Laesio traumatica reg infrascapular lat sin".into()),
@@ -1781,6 +1786,41 @@ mod tests {
         }
         if let Ok(dir) = std::env::var("MJEKU_PDF_DIR") {
             std::fs::write(format!("{dir}/raport.pdf"), &pdf).unwrap();
+            let mut demo = data.clone();
+            demo.clinic_name = "Poliklinika Shembull".into();
+            demo.lines.clear();
+            demo.client_name = "Arta Shembull".into();
+            demo.ekg = Some("Ritëm sinusal".into());
+            demo.others = Some("Pa veçori".into());
+            demo.blood_pressure_systolic = Some("160".into());
+            demo.protocol_no = Some("1204/26".into());
+            demo.doctor_name = Some("Agim Shembull".into());
+            demo.doctor_specialty = Some("Spec. i mjekësisë familjare".into());
+            demo.complaints = Some("Dhimbje e shpinës pas lëndimit, që 3-4 ditë.".into());
+            demo.examinations = Some("Në prekje reagon pak në dhimbje.".into());
+            demo.diagnosis = Some("St. post laesio traumatica reg. infrascapularis".into());
+            demo.therapies = Some("1. tbl. Paracetamol 500 mg 3x1
+2. ung. Diclofenac 2x në ditë".into());
+            demo.advice = Some("Nëse për 2-3 ditë nuk kalon, të lajmërohet.".into());
+            demo.additional_notes = None;
+            std::fs::write(format!("{dir}/shembull-raport.pdf"), render_visit_pdf(&demo).unwrap()).unwrap();
+            for f in ["a5", "80"] {
+                let mut x = rc.clone();
+                x.format = f.into();
+                x.clinic_name = demo.clinic_name.clone();
+                x.client_name = Some(demo.client_name.clone());
+                x.client_dob = demo.client_dob.clone();
+                x.client_gender = Some("F".into());
+                x.client_address = Some("Rr. Nene Tereza, Nr. 24, Prishtine".into());
+                x.client_phone = demo.client_phone.clone();
+                x.client_code = demo.client_code.clone();
+                x.client_allergies = demo.client_allergies.clone();
+                x.doctor_name = demo.doctor_name.clone();
+                x.diagnosis = demo.diagnosis.clone();
+                x.content = Some("tbl. Paracetamol 500 mg 3x1
+ung. Diclofenac 2x në ditë".into());
+                std::fs::write(format!("{dir}/shembull-receta-{f}.pdf"), render_prescription_pdf(&x).unwrap()).unwrap();
+            }
             std::fs::write(format!("{dir}/raport-a5.pdf"), &long_pdf).unwrap();
         }
         // Portable across Windows accounts, macOS and CI: no hardcoded output path.
@@ -1813,6 +1853,7 @@ pub struct PrescriptionPdfData {
     pub client_address: Option<String>,
     pub client_gender: Option<String>,
     pub client_phone: Option<String>,
+    pub client_personal_no: Option<String>,
     pub client_allergies: Option<String>,
     pub vitals: Option<String>, // "Tensioni arterial: 160/80 mmHg; EKG: ..."
     pub protocol_no: Option<String>,
@@ -1978,6 +2019,7 @@ pub fn render_prescription_pdf(data: &PrescriptionPdfData) -> anyhow::Result<Vec
     let bottom: f32 = if is_thermal { 34.0 } else { 52.0 };
     let mut info: Vec<(&str, &str, bool)> = Vec::new();
     if !is_thermal {
+        info.push(("Numri personal", opt(&data.client_personal_no), false));
         info.push(("Adresa", opt(&data.client_address), false));
         info.push(("Gjinia", opt(&data.client_gender), false));
         info.push(("Telefoni", opt(&data.client_phone), false));

@@ -203,6 +203,17 @@ mod clinical_share_tests {
         let c = db.clients_get("c1").unwrap().unwrap();
         assert_eq!((c.allergies.as_deref(), c.phone.as_deref()), (Some("Penicilinë"), Some("044")));
         assert!(allergies_set(&db, "c1", " ").is_err());
+        // Numri personal: ruhet kur thirrësi s'e dërgon, hiqet me "" dhe vjen nga cloud-i.
+        let up = |v: serde_json::Value| db.clients_upsert(serde_json::from_value(v).unwrap()).unwrap();
+        up(serde_json::json!({"id":"c1","name":"Test","personal_no":" 1000000000 "}));
+        assert_eq!(up(serde_json::json!({"id":"c1","name":"Test"})).personal_no.as_deref(), Some("1000000000"));
+        let mut remote = db.clients_get("c1").unwrap().unwrap();
+        remote.personal_no = None; // server ose version i vjetër
+        db.apply_remote_client(&remote).unwrap();
+        assert_eq!(db.clients_get("c1").unwrap().unwrap().personal_no.as_deref(), Some("1000000000"));
+        assert_eq!(db.clients_list(Some("1000000000".into())).unwrap().len(), 1);
+        up(serde_json::json!({"id":"c1","name":"Test","personal_no":""}));
+        assert_eq!(db.clients_get("c1").unwrap().unwrap().personal_no.as_deref(), Some(""));
     }
 
     #[test]

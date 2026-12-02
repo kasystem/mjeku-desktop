@@ -859,9 +859,6 @@ fn opt(s: &str) -> Option<String> {
 /// (pronari 2026-12-02); për shumicën e pacientëve del bosh.
 fn client_notes(p: &SrcPatient) -> String {
     let mut l = Vec::new();
-    if !p.personal_no.is_empty() {
-        l.push(format!("Nr. personal: {}", p.personal_no));
-    }
     for (k, v) in &p.extra {
         l.push(if k == "Shënime" { v.clone() } else { format!("{k}: {v}") });
     }
@@ -1122,6 +1119,7 @@ pub fn import(db: &Db, clinic: &str, bytes: &[u8], file_name: &str, o: &ImportOp
                     weight_kg: None,
                     height_cm: None,
                     patient_code: opt(&p.code),
+                    personal_no: opt(&p.personal_no),
                     created_at: now.clone(),
                     updated_at: now.clone(),
                     deleted: 0,
@@ -1169,14 +1167,14 @@ pub fn import(db: &Db, clinic: &str, bytes: &[u8], file_name: &str, o: &ImportOp
 fn queue_client(tx: &rusqlite::Transaction<'_>, id: &str, now: &str) -> anyhow::Result<()> {
     let c = tx.query_row(
         "SELECT id, name, phone, email, notes, first_name, last_name, parent_name, dob, gender, city, address, allergies,
-                weight_kg, height_cm, patient_code, created_at, updated_at, deleted FROM clients WHERE id=?1",
+                weight_kg, height_cm, patient_code, created_at, updated_at, deleted, personal_no FROM clients WHERE id=?1",
         params![id],
         |r| {
             Ok(Client {
                 id: r.get(0)?, name: r.get(1)?, phone: r.get(2)?, email: r.get(3)?, notes: r.get(4)?,
                 first_name: r.get(5)?, last_name: r.get(6)?, parent_name: r.get(7)?, dob: r.get(8)?, gender: r.get(9)?,
                 city: r.get(10)?, address: r.get(11)?, allergies: r.get(12)?, weight_kg: r.get(13)?, height_cm: r.get(14)?,
-                patient_code: r.get(15)?, created_at: r.get(16)?, updated_at: r.get(17)?, deleted: r.get(18)?,
+                patient_code: r.get(15)?, personal_no: r.get(19)?, created_at: r.get(16)?, updated_at: r.get(17)?, deleted: r.get(18)?,
             })
         },
     )?;

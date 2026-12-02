@@ -3343,6 +3343,7 @@ impl Db {
             ("weight_kg", "REAL"),
             ("height_cm", "REAL"),
             ("patient_code", "TEXT"),
+            ("personal_no", "TEXT"),
         ] {
             Self::add_column_if_missing(conn, "clients", col, ddl)?;
         }
@@ -4241,10 +4242,10 @@ impl Db {
             let mut stmt = conn.prepare(
         "SELECT id, name, phone, email, notes,
                 first_name, last_name, parent_name, dob, gender, city, address, allergies, weight_kg, height_cm, patient_code,
-                created_at, updated_at, deleted
+                created_at, updated_at, deleted, personal_no
          FROM clients
          WHERE deleted = 0 AND (
-           name LIKE ?1 OR phone LIKE ?1 OR email LIKE ?1 OR COALESCE(patient_code,'') LIKE ?1
+           name LIKE ?1 OR phone LIKE ?1 OR email LIKE ?1 OR COALESCE(patient_code,'') LIKE ?1 OR COALESCE(personal_no,'') LIKE ?1
          )
          ORDER BY updated_at DESC
          LIMIT 50000",
@@ -4267,6 +4268,7 @@ impl Db {
                     weight_kg: row.get(13)?,
                     height_cm: row.get(14)?,
                     patient_code: row.get(15)?,
+                    personal_no: row.get(19)?,
                     created_at: row.get(16)?,
                     updated_at: row.get(17)?,
                     deleted: row.get(18)?,
@@ -4281,7 +4283,7 @@ impl Db {
         let mut stmt = conn.prepare(
       "SELECT id, name, phone, email, notes,
               first_name, last_name, parent_name, dob, gender, city, address, allergies, weight_kg, height_cm, patient_code,
-              created_at, updated_at, deleted
+              created_at, updated_at, deleted, personal_no
        FROM clients
        WHERE deleted = 0
        ORDER BY updated_at DESC
@@ -4305,6 +4307,7 @@ impl Db {
                 weight_kg: row.get(13)?,
                 height_cm: row.get(14)?,
                 patient_code: row.get(15)?,
+                personal_no: row.get(19)?,
                 created_at: row.get(16)?,
                 updated_at: row.get(17)?,
                 deleted: row.get(18)?,
@@ -4323,7 +4326,7 @@ impl Db {
         .query_row(
           "SELECT id, name, phone, email, notes,
                   first_name, last_name, parent_name, dob, gender, city, address, allergies, weight_kg, height_cm, patient_code,
-                  created_at, updated_at, deleted
+                  created_at, updated_at, deleted, personal_no
            FROM clients WHERE id=?1",
           params![id],
           |row| {
@@ -4344,6 +4347,7 @@ impl Db {
               weight_kg: row.get(13)?,
               height_cm: row.get(14)?,
               patient_code: row.get(15)?,
+              personal_no: row.get(19)?,
               created_at: row.get(16)?,
               updated_at: row.get(17)?,
               deleted: row.get(18)?,
@@ -4374,6 +4378,15 @@ impl Db {
         let weight_kg = input.weight_kg;
         let height_cm = input.height_cm;
         let patient_code = input.patient_code;
+        // None = thirrësi s'e njeh fushën: ruaj numrin ekzistues; "" = hiqe.
+        let personal_no: Option<String> = match input.personal_no {
+            Some(v) => Some(v.trim().to_string()),
+            None => self
+                .conn()?
+                .query_row("SELECT personal_no FROM clients WHERE id=?1", params![id], |r| r.get(0))
+                .optional()?
+                .flatten(),
+        };
         let now = now_iso();
 
         let mut conn = self.conn()?;
@@ -4390,10 +4403,10 @@ impl Db {
         tx.execute(
       "INSERT INTO clients (id, name, phone, email, notes,
                             first_name, last_name, parent_name, dob, gender, city, address, allergies, weight_kg, height_cm, patient_code,
-                            created_at, updated_at, deleted)
+                            created_at, updated_at, deleted, personal_no)
        VALUES (?1, ?2, ?3, ?4, ?5,
                ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
-               ?17, ?18, 0)
+               ?17, ?18, 0, ?19)
        ON CONFLICT(id) DO UPDATE SET
          name=excluded.name,
          phone=excluded.phone,
@@ -4410,6 +4423,7 @@ impl Db {
          weight_kg=excluded.weight_kg,
          height_cm=excluded.height_cm,
          patient_code=excluded.patient_code,
+         personal_no=COALESCE(excluded.personal_no, clients.personal_no),
          updated_at=excluded.updated_at,
          deleted=excluded.deleted",
       params![
@@ -4430,7 +4444,8 @@ impl Db {
         &height_cm,
         &patient_code,
         &created_at,
-        &now
+        &now,
+        &personal_no
       ],
     )?;
         let row = Client {
@@ -4450,6 +4465,7 @@ impl Db {
             weight_kg,
             height_cm,
             patient_code,
+            personal_no,
             created_at: created_at.clone(),
             updated_at: now.clone(),
             deleted: 0,
@@ -4475,7 +4491,7 @@ impl Db {
       .query_row(
         "SELECT id, name, phone, email, notes,
                 first_name, last_name, parent_name, dob, gender, city, address, allergies, weight_kg, height_cm, patient_code,
-                created_at, updated_at, deleted
+                created_at, updated_at, deleted, personal_no
          FROM clients WHERE id=?1",
         params![id],
         |r| {
@@ -4496,6 +4512,7 @@ impl Db {
             weight_kg: r.get(13)?,
             height_cm: r.get(14)?,
             patient_code: r.get(15)?,
+            personal_no: r.get(19)?,
             created_at: r.get(16)?,
             updated_at: r.get(17)?,
             deleted: r.get(18)?,
@@ -9016,10 +9033,10 @@ impl Db {
         conn.execute(
       "INSERT INTO clients (id, name, phone, email, notes,
                             first_name, last_name, parent_name, dob, gender, city, address, allergies, weight_kg, height_cm, patient_code,
-                            created_at, updated_at, deleted)
+                            created_at, updated_at, deleted, personal_no)
        VALUES (?1, ?2, ?3, ?4, ?5,
                ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
-               ?17, ?18, ?19)
+               ?17, ?18, ?19, ?20)
        ON CONFLICT(id) DO UPDATE SET
          name=excluded.name,
          phone=excluded.phone,
@@ -9036,6 +9053,7 @@ impl Db {
          weight_kg=excluded.weight_kg,
          height_cm=excluded.height_cm,
          patient_code=excluded.patient_code,
+         personal_no=COALESCE(excluded.personal_no, clients.personal_no),
          created_at=excluded.created_at,
          updated_at=excluded.updated_at,
          deleted=excluded.deleted",
@@ -9058,7 +9076,8 @@ impl Db {
         row.patient_code,
         row.created_at,
         row.updated_at,
-        row.deleted
+        row.deleted,
+        row.personal_no
       ],
     )?;
         Ok(())

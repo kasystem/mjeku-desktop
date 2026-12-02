@@ -58,6 +58,9 @@ pub struct Client {
     pub weight_kg: Option<f64>,
     pub height_cm: Option<f64>,
     pub patient_code: Option<String>,
+    /// Numri personal (opsional). Mungon te versionet/serverët e vjetër.
+    #[serde(default)]
+    pub personal_no: Option<String>,
     pub created_at: String,
     pub updated_at: String,
     pub deleted: i64,
@@ -81,6 +84,9 @@ pub struct ClientUpsertInput {
     pub weight_kg: Option<f64>,
     pub height_cm: Option<f64>,
     pub patient_code: Option<String>,
+    /// Numri personal (opsional). Mungon te versionet/serverët e vjetër.
+    #[serde(default)]
+    pub personal_no: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

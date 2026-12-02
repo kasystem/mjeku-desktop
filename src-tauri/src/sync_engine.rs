@@ -3,6 +3,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+/// Set when the server has no clients.personal_no column (until the next start).
+static PERSONAL_NO_UNSUPPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Set when the server has no doctor_accounts.card_hash column (until the next start).
 static CARD_HASH_UNSUPPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -755,7 +757,15 @@ impl SyncEngine {
                 // 0.6.6: doctor_accounts.card_hash exists only on servers migrated for card login; an older
                 // server (or the legacy Mjeku project) refuses the unknown column → resend without it, once.
                 let mut strip_card = table == "doctor_accounts" && CARD_HASH_UNSUPPORTED.load(std::sync::atomic::Ordering::Acquire);
+                let mut strip_personal = table == "clients" && PERSONAL_NO_UNSUPPORTED.load(std::sync::atomic::Ordering::Acquire);
                 let (status, body) = loop {
+                    if strip_personal {
+                        for row in payload.iter_mut() {
+                            if let Some(o) = row.as_object_mut() {
+                                o.remove("personal_no");
+                            }
+                        }
+                    }
                     if strip_card {
                         for row in payload.iter_mut() {
                             if let Some(o) = row.as_object_mut() {
@@ -771,6 +781,11 @@ impl SyncEngine {
                         .await?;
                     let status = resp.status();
                     let body = resp.text().await.unwrap_or_default();
+                    if !status.is_success() && table == "clients" && !strip_personal && body.contains("personal_no") {
+                        PERSONAL_NO_UNSUPPORTED.store(true, std::sync::atomic::Ordering::Release);
+                        strip_personal = true;
+                        continue;
+                    }
                     if !status.is_success() && table == "doctor_accounts" && !strip_card && body.contains("card_hash") {
                         CARD_HASH_UNSUPPORTED.store(true, std::sync::atomic::Ordering::Release);
                         strip_card = true;
