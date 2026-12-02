@@ -3,8 +3,7 @@
 //! Rregullat:
 //! - analiza nuk shkruan asgjë; importi është një transaksion i vetëm, pas një kopjeje rezervë;
 //! - ID-të dalin nga klinika + kodi i vjetër, prandaj importi i dytë i të njëjtit skedar nuk dyfishon;
-//! - shumat e vjetra ruhen vetëm si shënim te pacienti: kurrë shitje, pagesë, arkë apo kupon;
-//!   (shënimi i vizitës printohet në raport, prandaj shumat nuk shkruhen atje);
+//! - shumat e vjetra nuk importohen: as shitje, pagesë, arkë, kupon, as shënim;
 //! - çdo rresht i krijuar regjistrohet, që importi të mund të kthehet mbrapsht.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -148,8 +147,6 @@ pub struct Preview {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct ImportOptions {
-    #[serde(default)]
-    pub money_notes: bool,
     #[serde(default)]
     pub empty_visits: bool,
     /// doktori i skedarit → id e mjekut në Mjeku ("" = pa mjek, emri mbetet si shënim)
@@ -858,31 +855,18 @@ fn opt(s: &str) -> Option<String> {
     (!s.is_empty()).then(|| s.to_string())
 }
 
-fn src_label(src: &str) -> &'static str {
-    if src == SRC_IPACIENTI { "iPacienti" } else { "lista e importuar" }
-}
-
-fn client_notes(p: &SrcPatient, src: &str, money_notes: bool) -> String {
-    let mut l = vec![format!("Nga {}{}", src_label(src), if p.code.is_empty() { String::new() } else { format!(" · kodi {}", p.code) })];
+/// Vetëm të dhënat që s'kanë fushë të vetën (nr. personal, grupi i gjakut…). Pa kod, pa burim, pa shuma
+/// (pronari 2026-12-02); për shumicën e pacientëve del bosh.
+fn client_notes(p: &SrcPatient) -> String {
+    let mut l = Vec::new();
     if !p.personal_no.is_empty() {
         l.push(format!("Nr. personal: {}", p.personal_no));
     }
     for (k, v) in &p.extra {
-        l.push(format!("{k}: {v}"));
+        l.push(if k == "Shënime" { v.clone() } else { format!("{k}: {v}") });
     }
-    if money_notes && src == SRC_IPACIENTI && p.money.iter().any(|m| m.abs() > 0.004) {
-        l.push(format!("Gjendja e vjetër: faturuar {:.2} €, paguar {:.2} €, borxhi {:.2} €", p.money[0], p.money[1], p.money[2]));
-        for v in &p.visits {
-            if v.money.iter().any(|m| m.abs() > 0.004) {
-                l.push(format!(
-                    "  {}: {:.2} €, paguar {:.2} €, borxhi {:.2} €",
-                    v.at.map(|d| d.format("%d.%m.%Y").to_string()).unwrap_or_else(|| "pa datë".into()),
-                    v.money[0], v.money[1], v.money[2]
-                ));
-            }
-        }
-    }
-    l.join("\n")
+    l.join("
+")
 }
 
 /// Numri i pastër i matjes, vetëm kur është brenda kufijve dhe njësia është ajo e pritura.
@@ -1100,10 +1084,10 @@ pub fn import(db: &Db, clinic: &str, bytes: &[u8], file_name: &str, o: &ImportOp
         };
         let client_id = match target {
             Some(id) => {
-                if pl.imported_to.is_none() {
+                if pl.imported_to.is_none() && !client_notes(p).is_empty() {
                     // Bashkim: shënimet shtohen, asgjë tjetër e pacientit ekzistues nuk ndryshon.
                     let before: String = tx.query_row("SELECT COALESCE(notes,'') FROM clients WHERE id=?1", params![id], |r| r.get(0))?;
-                    let after = [before.as_str(), &client_notes(p, parsed.source, o.money_notes)].iter().filter(|s| !s.is_empty()).cloned().collect::<Vec<_>>().join("\n\n");
+                    let after = [before.as_str(), &client_notes(p)].iter().filter(|s| !s.is_empty()).cloned().collect::<Vec<_>>().join("\n\n");
                     tx.execute("UPDATE clients SET notes=?2, updated_at=?3 WHERE id=?1", params![id, after, now])?;
                     queue_client(&tx, &id, &now)?;
                     // pacienti mund të jetë krijuar nga ky import: shënimi i tij numërohet si i yni
@@ -1126,7 +1110,7 @@ pub fn import(db: &Db, clinic: &str, bytes: &[u8], file_name: &str, o: &ImportOp
                     name: p.full.clone(),
                     phone: opt(&p.phone),
                     email: opt(&p.email),
-                    notes: opt(&client_notes(p, parsed.source, o.money_notes)),
+                    notes: opt(&client_notes(p)),
                     first_name: opt(&p.first),
                     last_name: opt(&p.last),
                     parent_name: opt(&p.parent),
@@ -1328,7 +1312,7 @@ mod tests {
 A1;Arben;Ilir;Prova;01.02.1980;M;044111222;\nA2;Arben;Ilir;Prova;01.02.1980;M;;\nA3;Besa;;Prova;31.12.2999;F;;123\n;;;;;;;\n";
 
     fn opts(d: &[(&str, &str)]) -> ImportOptions {
-        ImportOptions { money_notes: true, empty_visits: true, decisions: d.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect(), ..Default::default() }
+        ImportOptions { empty_visits: true, decisions: d.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect(), ..Default::default() }
     }
 
     fn count(db: &Db, t: &str) -> i64 {
@@ -1393,6 +1377,10 @@ A1;Arben;Ilir;Prova;01.02.1980;M;044111222;\nA2;Arben;Ilir;Prova;01.02.1980;M;;\
         let r = import(&db, "K", &b, "x.xlsx", &opts(&d)).unwrap();
         println!("{r:?} {:?}", t.elapsed());
         assert_eq!((count(&db, "clients"), count(&db, "visits")), (950, 1098));
+        let noted: i64 = db.conn().unwrap().query_row("SELECT COUNT(1) FROM clients WHERE COALESCE(notes,'')<>''", [], |r| r.get(0)).unwrap();
+        let bad: i64 = db.conn().unwrap().query_row("SELECT COUNT(1) FROM clients WHERE notes LIKE '%€%' OR notes LIKE '%Nga %'", [], |r| r.get(0)).unwrap();
+        println!("pacientë me shënim {noted}");
+        assert_eq!(bad, 0);
         for t in ["sales", "payments", "cash_ledger", "visit_items"] { assert_eq!(count(&db, t), 0); }
         let vis = db.conn().unwrap().query_row("SELECT SUM(date IS NULL), SUM(visit_time IS NULL), SUM(notes LIKE '%€%') FROM visits", [], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, Option<i64>>(2)?))).unwrap();
         println!("pa date/ore/para ne shenim vizite {vis:?}");
