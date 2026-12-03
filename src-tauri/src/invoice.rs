@@ -65,6 +65,9 @@ pub struct VisitPdfData {
     pub doctor_title: Option<String>,
     pub doctor_specialty: Option<String>,
     pub doctor_phone: Option<String>,
+    pub doctor_code: Option<String>,
+    /// Vula + nënshkrimi (një foto), ose asgjë.
+    pub marks_png: Option<Vec<u8>>,
     pub ekg: Option<String>,
     pub eho: Option<String>,
     pub others: Option<String>,
@@ -1314,11 +1317,19 @@ pub fn render_visit_pdf(data: &VisitPdfData) -> anyhow::Result<Vec<u8>> {
     // ── Nënshkrimi i mjekut ────────────────────────────────────────────────
     let name = opt(&data.doctor_name);
     if !name.is_empty() {
-        turn(&mut layer, &mut y, 22.0);
+        let extra = if data.marks_png.is_some() { 26.0 } else { 0.0 };
+        turn(&mut layer, &mut y, 26.0 + extra);
         let who = doctor_line(opt(&data.doctor_title), name);
-        let mut yy = (y - 10.0).min(46.0);
+        let mut yy = (y - 10.0 - extra).min(50.0);
+        if let Some(m) = &data.marks_png {
+            place_png(&layer, m, CR - 70.0, yy + 5.5, 70.0, 26.0);
+        }
+        let code = match opt(&data.doctor_code) {
+            "" => String::new(),
+            c => format!("Kodi: {c}"),
+        };
         hline(&layer, CR - 62.0, CR, yy + 5.0, 0.4, c_gray_mid());
-        for (i, t) in [who.as_str(), opt(&data.doctor_specialty), opt(&data.doctor_phone)].iter().enumerate() {
+        for (i, t) in [who.as_str(), opt(&data.doctor_specialty), code.as_str(), opt(&data.doctor_phone)].iter().enumerate() {
             if t.is_empty() {
                 continue;
             }
@@ -1794,6 +1805,8 @@ mod tests {
             doctor_title: None,
             doctor_specialty: Some("Stomatolog".to_string()),
             doctor_phone: Some("+383 44 000 000".to_string()),
+            doctor_code: Some("DR01".to_string()),
+            marks_png: std::env::var("MJEKU_PDF_MARKS").ok().and_then(|p| std::fs::read(p).ok()),
             ekg: Some("Ritem sinusal".to_string()),
             eho: None,
             others: None,
@@ -1862,6 +1875,7 @@ mod tests {
             clinic_name: "Klinika Test".into(), logo_png: None, format: "a5".into(), kind: "recete".into(), doc_title: None,
             number: Some("RC-2026-1-0001".into()), date: "2026-12-03".into(), doctor_name: Some("Artan Krasniqi".into()), doctor_title: None,
             doctor_specialty: Some("Spec. i mjekësisë familjare".into()), doctor_phone: Some("+383 44 000 000".into()),
+            doctor_code: Some("DR01".into()), marks_png: data.marks_png.clone(),
             client_name: Some("Pacient Test".into()), client_dob: Some("1968-01-01".into()), client_code: Some("002091".into()),
             client_address: Some("Rr. Test, Prizren".into()), client_gender: Some("M".into()), client_phone: Some("044".into()), client_personal_no: Some("1000000000".into()),
             client_allergies: long.client_allergies.clone(), vitals: Some("Tensioni arterial: 160/80 mmHg; Pulsi: 72 bpm; EKG: ritëm sinusal".into()),
@@ -1953,6 +1967,9 @@ pub struct PrescriptionPdfData {
     pub vitals: Option<String>, // "Tensioni arterial: 160/80 mmHg; EKG: ..."
     pub protocol_no: Option<String>,
     pub doctor_phone: Option<String>,
+    pub doctor_code: Option<String>,
+    /// Vula + nënshkrimi (një foto), ose asgjë.
+    pub marks_png: Option<Vec<u8>>,
     pub contact: ClinicContact,
     pub diagnosis: Option<String>,
     pub content: Option<String>, // rreshtat e recetes / teksti i udhezimit; bosh => vija
@@ -2114,7 +2131,14 @@ pub fn render_prescription_pdf(data: &PrescriptionPdfData) -> anyhow::Result<Vec
     y -= lh + 1.0;
 
     // Rreshtat tjerë të pacientit; alergjia gjithmonë e plotë (nuk pritet).
-    let bottom: f32 = if is_thermal { 34.0 } else { 52.0 };
+    // Me vulë: vula mbi vijë, emri poshtë saj, që barnat të mos shtyhen në faqe të dytë.
+    let marks = data.marks_png.is_some();
+    let bottom: f32 = match (is_thermal, marks) {
+        (true, false) => 34.0,
+        (true, true) => 47.0,
+        (false, false) => 52.0,
+        (false, true) => 58.0,
+    };
     let mut info: Vec<(&str, &str, bool)> = Vec::new();
     if !is_thermal {
         info.push(("Numri personal", opt(&data.client_personal_no), false));
@@ -2226,11 +2250,14 @@ pub fn render_prescription_pdf(data: &PrescriptionPdfData) -> anyhow::Result<Vec
 
     let sx = if is_thermal { ml } else { cr - 70.0 };
     let sw = if is_thermal { cw } else { 70.0 };
+    if let Some(m) = &data.marks_png {
+        place_png(&layer, m, sx, sig_y + 0.6, sw, 22.0);
+    }
     ctxt_l(
         &layer,
         &font_b,
         sx,
-        sig_y + lh + 1.0,
+        if marks { sig_y - 4.2 } else { sig_y + lh + 1.0 },
         &name_line,
         base_sz,
         rgb(c1),
@@ -2240,16 +2267,19 @@ pub fn render_prescription_pdf(data: &PrescriptionPdfData) -> anyhow::Result<Vec
         &layer,
         &font,
         sx,
-        sig_y - lh + 1.5,
-        &match (spec, opt(&data.doctor_phone)) {
-            ("", "") => "Nenshkrimi".to_string(),
-            (s, "") => s.to_string(),
-            ("", p) => p.to_string(),
-            (s, p) => format!("{s}, {p}"),
+        if marks { sig_y - 8.6 } else { sig_y - lh + 1.5 },
+        &match [spec, opt(&data.doctor_phone)].iter().filter(|x| !x.is_empty()).copied().collect::<Vec<_>>().join(", ") {
+            s if s.is_empty() => "Nenshkrimi".to_string(),
+            s => s,
         },
         base_sz - 1.0,
         c_label(),
     );
+
+    if !opt(&data.doctor_code).is_empty() {
+        let t = format!("Kodi: {}", opt(&data.doctor_code));
+        ctxt_l(&layer, &font, sx, if marks { sig_y - 13.0 } else { sig_y - 2.0 * lh + 2.2 }, &t, base_sz - 1.0, c_label());
+    }
 
     if !is_thermal {
         ctxt_l(

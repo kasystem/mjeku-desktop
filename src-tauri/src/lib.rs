@@ -7,6 +7,7 @@ mod invoice;
 mod lab_devices;
 mod license_engine;
 mod clinical_share;
+mod print_marks;
 mod migration;
 mod models;
 mod orthopedics_pdf;
@@ -1848,6 +1849,56 @@ async fn protocol_set(
     .map_err(err_string)
 }
 
+// ---- Kodi dhe nënshkrimi i mjekut në dokumente: vetë mjeku ose pronari ----
+
+#[derive(Debug, Clone, serde::Serialize)]
+struct DoctorPrint {
+    code: String,
+    signature: Option<String>,
+}
+
+async fn require_doctor_or_owner(state: &State<'_, AppState>, doctor_id: &str) -> Result<(), String> {
+    if let SessionKind::Doctor { doctor_id: me, .. } = require_login(state).await? {
+        if me.trim() == doctor_id.trim() {
+            return Ok(());
+        }
+    }
+    require_owner(state).await.map(|_| ())
+}
+
+#[cfg_attr(not(feature = "embedded"), tauri::command)]
+async fn doctor_print_get(state: State<'_, AppState>, doctor_id: String) -> Result<DoctorPrint, String> {
+    require_doctor_or_owner(&state, &doctor_id).await?;
+    let db = state.db.clone();
+    tokio::task::spawn_blocking(move || -> anyhow::Result<DoctorPrint> {
+        use base64::Engine as _;
+        let (code, sig) = crate::print_marks::get(&db, doctor_id.trim())?;
+        Ok(DoctorPrint { code, signature: sig.map(|b| base64::engine::general_purpose::STANDARD.encode(b)) })
+    })
+    .await
+    .map_err(err_string)?
+    .map_err(err_string)
+}
+
+/// null = mos e ndrysho; "" = hiqe.
+#[cfg_attr(not(feature = "embedded"), tauri::command)]
+async fn doctor_print_set(
+    state: State<'_, AppState>,
+    doctor_id: String,
+    code: Option<String>,
+    signature: Option<String>,
+) -> Result<(), String> {
+    require_doctor_or_owner(&state, &doctor_id).await?;
+    let db = state.db.clone();
+    tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+        let sig = signature.as_deref().map(decode_base64_data).transpose()?;
+        crate::print_marks::set(&db, doctor_id.trim(), code.as_deref(), sig.as_deref())
+    })
+    .await
+    .map_err(err_string)?
+    .map_err(err_string)
+}
+
 // ---- Cilësimet → "Nga një aplikacion tjetër" (vetëm pronari / mjeku admin) ----
 
 async fn require_migration(state: &State<'_, AppState>) -> Result<(), String> {
@@ -3013,6 +3064,8 @@ async fn settings_set(
         || k == SEF_PRINTER_NAME_KEY
         || k == "module_certificates"
         || k == crate::clinical_share::KEY_SCOPE
+        || k == crate::print_marks::KEY_STAMP
+        || k == crate::print_marks::KEY_SIGNATURE
         || CENTRAL_BUSINESS_SETTING_KEYS.contains(&k.as_str());
     if owner_managed {
         let _ = require_owner(&state).await?;
@@ -3262,6 +3315,7 @@ async fn clinic_asset_set_png(
     let k = key.trim().to_lowercase();
     let (file_name, setting_key) = match k.as_str() {
         "logo" => ("clinic_logo.png", "clinic_logo_path"),
+        "stamp" => ("clinic_stamp.png", crate::print_marks::KEY_STAMP),
         "pdf_header" => ("pdf_header.png", "pdf_header_path"),
         _ => return Err("key duhet te jete: logo ose pdf_header".to_string()),
     };
@@ -3279,6 +3333,9 @@ async fn clinic_asset_set_png(
     tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
         std::fs::create_dir_all(&assets_dir)?;
         let bytes = decode_base64_data(&base64_png)?;
+        if setting_key == crate::print_marks::KEY_STAMP {
+            crate::print_marks::check_png(&bytes)?;
+        }
         std::fs::write(&out_path, bytes)?;
         db.setting_set(setting_key, &rel)?;
         Ok(())
@@ -3298,6 +3355,7 @@ async fn clinic_asset_clear_png(
     let k = key.trim().to_lowercase();
     let (file_name, setting_key) = match k.as_str() {
         "logo" => ("clinic_logo.png", "clinic_logo_path"),
+        "stamp" => ("clinic_stamp.png", crate::print_marks::KEY_STAMP),
         "pdf_header" => ("pdf_header.png", "pdf_header_path"),
         _ => return Err("key duhet te jete: logo ose pdf_header".to_string()),
     };
@@ -4632,6 +4690,8 @@ async fn visit_export_pdf(
             .and_then(|did| db.doctors_get(did).ok().flatten())
             .map(|d| (Some(d.name), d.title, d.specialty, d.phone))
             .unwrap_or((None, None, None, None));
+        let own = matches!(&session, SessionKind::Doctor { doctor_id, .. } if visit.doctor_id.as_deref().map(str::trim) == Some(doctor_id.trim()));
+        let (doctor_code, marks_png) = crate::print_marks::for_document(&db, &data_dir, visit.doctor_id.as_deref(), own);
         let (ekg, eho, others) = crate::clinical_share::visit_notes(visit.specialty_report.as_deref());
 
         let lines: Vec<crate::invoice::InvoiceLine> = db
@@ -4671,6 +4731,8 @@ async fn visit_export_pdf(
             doctor_title,
             doctor_specialty,
             doctor_phone,
+            doctor_code,
+            marks_png,
             ekg,
             eho,
             others,
@@ -6073,6 +6135,9 @@ async fn prescription_export_pdf(
             (None, None, None, None)
         };
 
+        let own = matches!(&session, SessionKind::Doctor { doctor_id, .. } if doctor_id_opt.as_deref().map(str::trim) == Some(doctor_id.trim()));
+        let (doctor_code, marks_png) = crate::print_marks::for_document(&db, &data_dir, doctor_id_opt.as_deref(), own);
+
         // Numri i recetës/udhëzimit — caktohet vetëm kur ruhet (jo në parapamje), që të mos harxhohen numra.
         // Pjesa e PC-së vjen nga Cilësimet ("device_number", parazgjedhje 1).
         let number: Option<String> = if save {
@@ -6119,6 +6184,8 @@ async fn prescription_export_pdf(
             doctor_name,
             doctor_title,
             doctor_specialty,
+            doctor_code,
+            marks_png,
             client_name: client_opt.as_ref().map(|c| c.name.clone()),
             client_dob: client_opt.as_ref().and_then(|c| c.dob.clone()),
             client_code: client_opt.as_ref().and_then(|c| c.patient_code.clone()),
@@ -7496,7 +7563,9 @@ pub fn run() {
             patient_safety,
             patient_allergies_set,
             protocol_list,
-            protocol_set
+            protocol_set,
+            doctor_print_get,
+            doctor_print_set
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

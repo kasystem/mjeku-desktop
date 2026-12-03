@@ -210,6 +210,8 @@ pub const COMMANDS: &[&str] = &[
     "patient_allergies_set",
     "protocol_list",
     "protocol_set",
+    "doctor_print_get",
+    "doctor_print_set",
 ];
 
 pub async fn dispatch(app: &AppHandle, st: &'static AppState, cmd: &str, args: Value) -> Result<Value, Value> {
@@ -1697,6 +1699,24 @@ pub async fn dispatch(app: &AppHandle, st: &'static AppState, cmd: &str, args: V
             }
             let a: A = serde_json::from_value(if args.is_null() { Value::Object(Default::default()) } else { args }).map_err(|e| Value::String(format!("invalid args for protocol_set: {e}")))?;
             IntoResp::into_resp(protocol_set(State(st), a.entity_type, a.entity_id, a.number).await)
+        }
+        "doctor_print_get" => {
+            #[derive(serde::Deserialize)]
+            struct A {
+                #[serde(rename = "doctorId")] doctor_id: String,
+            }
+            let a: A = serde_json::from_value(if args.is_null() { Value::Object(Default::default()) } else { args }).map_err(|e| Value::String(format!("invalid args for doctor_print_get: {e}")))?;
+            IntoResp::into_resp(doctor_print_get(State(st), a.doctor_id).await)
+        }
+        "doctor_print_set" => {
+            #[derive(serde::Deserialize)]
+            struct A {
+                #[serde(rename = "doctorId")] doctor_id: String,
+                #[serde(rename = "code")] code: Option<String>,
+                #[serde(rename = "signature")] signature: Option<String>,
+            }
+            let a: A = serde_json::from_value(if args.is_null() { Value::Object(Default::default()) } else { args }).map_err(|e| Value::String(format!("invalid args for doctor_print_set: {e}")))?;
+            IntoResp::into_resp(doctor_print_set(State(st), a.doctor_id, a.code, a.signature).await)
         }
         other => Err(Value::String(format!("Komanda e panjohur: {other}"))),
     }

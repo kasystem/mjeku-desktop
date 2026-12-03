@@ -3329,6 +3329,7 @@ impl Db {
 
     fn run_migrations(conn: &Connection) -> anyhow::Result<()> {
         crate::clinical_share::ensure_table(conn)?;
+        crate::print_marks::ensure_table(conn)?;
         // Additive migrations for older local DBs. Keep these idempotent.
         // clients
         for (col, ddl) in [
