@@ -1316,10 +1316,11 @@ pub fn render_visit_pdf(data: &VisitPdfData) -> anyhow::Result<Vec<u8>> {
 
     // ── Nënshkrimi i mjekut ────────────────────────────────────────────────
     let name = opt(&data.doctor_name);
-    if !name.is_empty() {
+    // Pa mjek del vetëm vula e klinikës.
+    if !name.is_empty() || data.marks_png.is_some() {
         let extra = if data.marks_png.is_some() { 26.0 } else { 0.0 };
         turn(&mut layer, &mut y, 26.0 + extra);
-        let who = doctor_line(opt(&data.doctor_title), name);
+        let who = if name.is_empty() { String::new() } else { doctor_line(opt(&data.doctor_title), name) };
         let mut yy = (y - 10.0 - extra).min(50.0);
         if let Some(m) = &data.marks_png {
             place_png(&layer, m, CR - 70.0, yy + 5.5, 70.0, 26.0);

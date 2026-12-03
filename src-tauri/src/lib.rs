@@ -1892,8 +1892,13 @@ async fn doctor_print_set(
     stamp: Option<String>,
 ) -> Result<(), String> {
     require_doctor_or_owner(&state, &doctor_id).await?;
+    let admin = require_owner(&state).await.is_ok();
     let db = state.db.clone();
     tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+        let off = |k: &str| db.setting_get(k).ok().flatten().is_some_and(|v| v.trim() == "off");
+        if !admin && signature.as_deref().is_some_and(|s| !s.is_empty()) && off(crate::print_marks::KEY_SIGNATURE) {
+            bail!("Administratori nuk e ka lejuar nënshkrimin e mjekut.");
+        }
         let sig = signature.as_deref().map(decode_base64_data).transpose()?;
         let stamp = stamp.as_deref().map(decode_base64_data).transpose()?;
         crate::print_marks::set(&db, doctor_id.trim(), code.as_deref(), sig.as_deref(), stamp.as_deref())
@@ -3068,6 +3073,8 @@ async fn settings_set(
         || k == SEF_PRINTER_NAME_KEY
         || k == "module_certificates"
         || k == "visit_price_in_form"
+        || k == crate::print_marks::KEY_OWNER_DOCTOR
+        || k == crate::print_marks::KEY_PRINT_STAMP
         || k == crate::clinical_share::KEY_SCOPE
         || k == crate::print_marks::KEY_STAMP
         || k == crate::print_marks::KEY_SIGNATURE
@@ -4695,7 +4702,7 @@ async fn visit_export_pdf(
             .and_then(|did| db.doctors_get(did).ok().flatten())
             .map(|d| (Some(d.name), d.title, d.specialty, d.phone))
             .unwrap_or((None, None, None, None));
-        let own = matches!(&session, SessionKind::Doctor { doctor_id, .. } if visit.doctor_id.as_deref().map(str::trim) == Some(doctor_id.trim()));
+        let own = crate::print_marks::is_own(&db, &session, visit.doctor_id.as_deref());
         let (doctor_code, marks_png) = crate::print_marks::for_document(&db, &data_dir, visit.doctor_id.as_deref(), own);
         let (ekg, eho, others) = crate::clinical_share::visit_notes(visit.specialty_report.as_deref());
 
@@ -6140,7 +6147,7 @@ async fn prescription_export_pdf(
             (None, None, None, None)
         };
 
-        let own = matches!(&session, SessionKind::Doctor { doctor_id, .. } if doctor_id_opt.as_deref().map(str::trim) == Some(doctor_id.trim()));
+        let own = crate::print_marks::is_own(&db, &session, doctor_id_opt.as_deref());
         let (doctor_code, marks_png) = crate::print_marks::for_document(&db, &data_dir, doctor_id_opt.as_deref(), own);
 
         // Numri i recetës/udhëzimit — caktohet vetëm kur ruhet (jo në parapamje), që të mos harxhohen numra.

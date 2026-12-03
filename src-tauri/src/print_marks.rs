@@ -10,7 +10,11 @@ use std::io::Cursor;
 use std::path::Path;
 
 pub const KEY_STAMP: &str = "clinic_stamp_path";
-pub const KEY_SIGNATURE: &str = "print_signature"; // "" = kur printon vetë mjeku | "always" | "off"
+/// 2026-12-03 (pronari): cili mjek është vetë pronari; bosh = pronari s'është mjek.
+pub const KEY_OWNER_DOCTOR: &str = "owner_doctor_id";
+pub const KEY_SIGNATURE: &str = "print_signature"; // "" / "always" = del gjithmonë | "own" = kur printon vetë mjeku | "off" = s'lejohet
+/// 2026-12-03 (pronari): admini vendos a del vula vetë. "" = po | "off" = jo.
+pub const KEY_PRINT_STAMP: &str = "print_stamp";
 
 pub fn ensure_table(conn: &Connection) -> anyhow::Result<()> {
     conn.execute_batch(
@@ -79,6 +83,19 @@ pub fn set(db: &Db, doctor_id: &str, code: Option<&str>, signature: Option<&[u8]
 }
 
 /// Kodi dhe fotoja (vula + nënshkrimi) për një dokument. `own` = e printon vetë mjeku i dokumentit.
+/// A e printon dokumentin vetë mjeku i vizitës (edhe kur mjeku është pronari).
+pub fn is_own(db: &Db, session: &crate::auth::SessionKind, doctor_id: Option<&str>) -> bool {
+    use crate::auth::{SessionKind, UserRole};
+    let Some(doctor_id) = doctor_id.map(str::trim).filter(|x| !x.is_empty()) else { return false };
+    match session {
+        SessionKind::Doctor { doctor_id: me, .. } => me.trim() == doctor_id,
+        SessionKind::User { role: UserRole::Owner } => {
+            db.setting_get(KEY_OWNER_DOCTOR).ok().flatten().is_some_and(|me| me.trim() == doctor_id)
+        }
+        _ => false,
+    }
+}
+
 pub fn for_document(db: &Db, data_dir: &Path, doctor_id: Option<&str>, own: bool) -> (Option<String>, Option<Vec<u8>>) {
     let setting = |k: &str| db.setting_get(k).ok().flatten().unwrap_or_default().trim().to_string();
     // Emri i skedarit është fiks: cilësimi vetëm tregon se vula është vendosur.
@@ -97,13 +114,14 @@ pub fn for_document(db: &Db, data_dir: &Path, doctor_id: Option<&str>, own: bool
     }
     let allowed = match setting(KEY_SIGNATURE).as_str() {
         "off" => false,
-        "always" => true,
-        _ => own,
+        "own" => own,
+        _ => true,
     };
+    let stamp = if setting(KEY_PRINT_STAMP) == "off" { None } else { own_stamp.or(stamp) };
     if !allowed {
         sig = None;
     }
-    ((!code.is_empty()).then_some(code), compose(own_stamp.or(stamp).as_deref(), sig.as_deref()))
+    ((!code.is_empty()).then_some(code), compose(stamp.as_deref(), sig.as_deref()))
 }
 
 /// Vula majtas dhe nënshkrimi djathtas, pak mbi njëra-tjetrën. Shumëzimi e bën të bardhën të tejdukshme.
@@ -148,6 +166,20 @@ pub(crate) mod print_marks_tests {
     }
 
     #[test]
+    fn owner_signs_only_as_the_linked_doctor() {
+        use crate::auth::{SessionKind, UserRole};
+        let db = Db::new_in_memory().unwrap();
+        let owner = SessionKind::User { role: UserRole::Owner };
+        assert!(!is_own(&db, &owner, Some("d1")));
+        db.setting_set(KEY_OWNER_DOCTOR, "d1").unwrap();
+        assert!(is_own(&db, &owner, Some("d1")));
+        assert!(!is_own(&db, &owner, Some("d2")));
+        assert!(!is_own(&db, &owner, None));
+        assert!(!is_own(&db, &SessionKind::User { role: UserRole::Cashier }, Some("d1")));
+        assert!(is_own(&db, &SessionKind::Doctor { doctor_id: "d2".into(), is_admin: false }, Some("d2")));
+    }
+
+    #[test]
     fn code_and_signature_follow_the_rules() {
         let db = Db::new_in_memory().unwrap();
         db.conn().unwrap().execute("INSERT INTO doctors(id,name,code,created_at,updated_at,deleted) VALUES('d1','Dr A','DR01','2026-01-01','2026-01-01',0)", []).unwrap();
@@ -158,9 +190,10 @@ pub(crate) mod print_marks_tests {
         set(&db, "d1", Some(" 1234 "), Some(&sig), None).unwrap();
         assert_eq!(for_document(&db, &dir, Some("d1"), true).0.as_deref(), Some("1234"));
         assert!(for_document(&db, &dir, Some("d1"), true).1.is_some());
-        assert!(for_document(&db, &dir, Some("d1"), false).1.is_none());
-        db.setting_set(KEY_SIGNATURE, "always").unwrap();
         assert!(for_document(&db, &dir, Some("d1"), false).1.is_some());
+        db.setting_set(KEY_SIGNATURE, "own").unwrap();
+        assert!(for_document(&db, &dir, Some("d1"), false).1.is_none());
+        assert!(for_document(&db, &dir, Some("d1"), true).1.is_some());
         db.setting_set(KEY_SIGNATURE, "off").unwrap();
         assert!(for_document(&db, &dir, Some("d1"), true).1.is_none());
         db.setting_set(KEY_SIGNATURE, "").unwrap();
@@ -175,6 +208,9 @@ pub(crate) mod print_marks_tests {
         assert!(get(&db, "d1").unwrap().1.is_none());
         let out = for_document(&db, &dir, Some("d1"), true).1.unwrap();
         assert_eq!(image_crate::load_from_memory(&out).unwrap().to_rgb8().get_pixel(280, 260).0, [0, 0, 255]);
+        db.setting_set(KEY_PRINT_STAMP, "off").unwrap();
+        assert!(for_document(&db, &dir, Some("d1"), true).1.is_none());
+        db.setting_set(KEY_PRINT_STAMP, "").unwrap();
         // E njëjta bazë hapet përsëri pa gabim.
         ensure_table(&db.conn().unwrap()).unwrap();
         set(&db, "d1", None, None, Some(&[])).unwrap();
