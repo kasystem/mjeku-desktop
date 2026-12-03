@@ -3067,6 +3067,7 @@ async fn settings_set(
     let owner_managed = k == FISCAL_PRINTER_PROVIDER_KEY
         || k == SEF_PRINTER_NAME_KEY
         || k == "module_certificates"
+        || k == "visit_price_in_form"
         || k == crate::clinical_share::KEY_SCOPE
         || k == crate::print_marks::KEY_STAMP
         || k == crate::print_marks::KEY_SIGNATURE
