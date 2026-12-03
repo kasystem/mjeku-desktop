@@ -1714,9 +1714,10 @@ pub async fn dispatch(app: &AppHandle, st: &'static AppState, cmd: &str, args: V
                 #[serde(rename = "doctorId")] doctor_id: String,
                 #[serde(rename = "code")] code: Option<String>,
                 #[serde(rename = "signature")] signature: Option<String>,
+                #[serde(rename = "stamp")] stamp: Option<String>,
             }
             let a: A = serde_json::from_value(if args.is_null() { Value::Object(Default::default()) } else { args }).map_err(|e| Value::String(format!("invalid args for doctor_print_set: {e}")))?;
-            IntoResp::into_resp(doctor_print_set(State(st), a.doctor_id, a.code, a.signature).await)
+            IntoResp::into_resp(doctor_print_set(State(st), a.doctor_id, a.code, a.signature, a.stamp).await)
         }
         other => Err(Value::String(format!("Komanda e panjohur: {other}"))),
     }

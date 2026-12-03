@@ -1855,6 +1855,7 @@ async fn protocol_set(
 struct DoctorPrint {
     code: String,
     signature: Option<String>,
+    stamp: Option<String>,
 }
 
 async fn require_doctor_or_owner(state: &State<'_, AppState>, doctor_id: &str) -> Result<(), String> {
@@ -1872,8 +1873,9 @@ async fn doctor_print_get(state: State<'_, AppState>, doctor_id: String) -> Resu
     let db = state.db.clone();
     tokio::task::spawn_blocking(move || -> anyhow::Result<DoctorPrint> {
         use base64::Engine as _;
-        let (code, sig) = crate::print_marks::get(&db, doctor_id.trim())?;
-        Ok(DoctorPrint { code, signature: sig.map(|b| base64::engine::general_purpose::STANDARD.encode(b)) })
+        let (code, sig, stamp) = crate::print_marks::get(&db, doctor_id.trim())?;
+        let b64 = |b: Vec<u8>| base64::engine::general_purpose::STANDARD.encode(b);
+        Ok(DoctorPrint { code, signature: sig.map(b64), stamp: stamp.map(b64) })
     })
     .await
     .map_err(err_string)?
@@ -1887,12 +1889,14 @@ async fn doctor_print_set(
     doctor_id: String,
     code: Option<String>,
     signature: Option<String>,
+    stamp: Option<String>,
 ) -> Result<(), String> {
     require_doctor_or_owner(&state, &doctor_id).await?;
     let db = state.db.clone();
     tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
         let sig = signature.as_deref().map(decode_base64_data).transpose()?;
-        crate::print_marks::set(&db, doctor_id.trim(), code.as_deref(), sig.as_deref())
+        let stamp = stamp.as_deref().map(decode_base64_data).transpose()?;
+        crate::print_marks::set(&db, doctor_id.trim(), code.as_deref(), sig.as_deref(), stamp.as_deref())
     })
     .await
     .map_err(err_string)?

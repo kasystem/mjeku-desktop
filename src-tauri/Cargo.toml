@@ -1,6 +1,6 @@
 [package]
 name = "mjeku_desktop"
-version = "0.6.24"
+version = "0.6.25"
 description = "Mjeku Desktop"
 authors = ["Mjeku"]
 edition = "2021"

@@ -1344,7 +1344,7 @@ pub fn render_visit_pdf(data: &VisitPdfData) -> anyhow::Result<Vec<u8>> {
 
 /// "Dr." vetëm një herë, edhe kur emri ose titulli e ka vetë.
 fn doctor_line(title: &str, name: &str) -> String {
-    let has_dr = name.to_lowercase().starts_with("dr") || title.to_lowercase().contains("dr");
+    let has_dr = name.to_lowercase().starts_with("dr") || name.to_lowercase().contains("dr.") || title.to_lowercase().contains("dr");
     let title = if title.is_empty() { String::new() } else { format!("{title} ") };
     format!("{title}{}{name}", if has_dr { "" } else { "Dr. " })
 }

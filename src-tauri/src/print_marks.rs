@@ -17,6 +17,11 @@ pub fn ensure_table(conn: &Connection) -> anyhow::Result<()> {
         "CREATE TABLE IF NOT EXISTS doctor_print (
            doctor_id TEXT PRIMARY KEY, code TEXT NOT NULL DEFAULT '', signature BLOB, updated_at TEXT NOT NULL);",
     )?;
+    // 2026-12-03 (pronari): vula e mjekut ose e kombinuar; zë vendin e vulës së klinikës.
+    let has = conn.prepare("SELECT stamp FROM doctor_print LIMIT 0").is_ok();
+    if !has {
+        conn.execute("ALTER TABLE doctor_print ADD COLUMN stamp BLOB", [])?;
+    }
     Ok(())
 }
 
@@ -34,37 +39,41 @@ pub fn check_png(bytes: &[u8]) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// (kodi, nënshkrimi) të mjekut.
-pub fn get(db: &Db, doctor_id: &str) -> anyhow::Result<(String, Option<Vec<u8>>)> {
+/// (kodi, nënshkrimi, vula) të mjekut.
+pub fn get(db: &Db, doctor_id: &str) -> anyhow::Result<(String, Option<Vec<u8>>, Option<Vec<u8>>)> {
     Ok(db
         .conn()?
-        .query_row("SELECT code, signature FROM doctor_print WHERE doctor_id=?1", params![doctor_id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .query_row("SELECT code, signature, stamp FROM doctor_print WHERE doctor_id=?1", params![doctor_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
         .optional()?
         .unwrap_or_default())
 }
 
-/// None = mos e ndrysho; kod bosh / nënshkrim bosh = hiqe.
-pub fn set(db: &Db, doctor_id: &str, code: Option<&str>, signature: Option<&[u8]>) -> anyhow::Result<()> {
+/// None = mos e ndrysho; kod, nënshkrim ose vulë bosh = hiqe.
+pub fn set(db: &Db, doctor_id: &str, code: Option<&str>, signature: Option<&[u8]>, stamp: Option<&[u8]>) -> anyhow::Result<()> {
     if db.doctors_get(doctor_id)?.filter(|d| d.deleted == 0).is_none() {
         bail!("Mjeku nuk u gjet.");
     }
-    let (old_code, old_sig) = get(db, doctor_id)?;
+    let (old_code, old_sig, old_stamp) = get(db, doctor_id)?;
     let code = code.map(|c| c.trim().to_string()).unwrap_or(old_code);
     if code.chars().count() > 30 {
         bail!("Kodi i mjekut është shumë i gjatë (më së shumti 30 shenja).");
     }
-    let sig = match signature {
-        None => old_sig,
-        Some(b) if b.is_empty() => None,
-        Some(b) => {
-            check_png(b)?;
-            Some(b.to_vec())
+    let pick = |new: Option<&[u8]>, old: Option<Vec<u8>>| -> anyhow::Result<Option<Vec<u8>>> {
+        match new {
+            None => Ok(old),
+            Some(b) if b.is_empty() => Ok(None),
+            Some(b) => {
+                check_png(b)?;
+                Ok(Some(b.to_vec()))
+            }
         }
     };
+    let sig = pick(signature, old_sig)?;
+    let stamp = pick(stamp, old_stamp)?;
     db.conn()?.execute(
-        "INSERT INTO doctor_print (doctor_id,code,signature,updated_at) VALUES (?1,?2,?3,?4)
-         ON CONFLICT(doctor_id) DO UPDATE SET code=excluded.code, signature=excluded.signature, updated_at=excluded.updated_at",
-        params![doctor_id, code, sig, now_iso()],
+        "INSERT INTO doctor_print (doctor_id,code,signature,updated_at,stamp) VALUES (?1,?2,?3,?4,?5)
+         ON CONFLICT(doctor_id) DO UPDATE SET code=excluded.code, signature=excluded.signature, stamp=excluded.stamp, updated_at=excluded.updated_at",
+        params![doctor_id, code, sig, now_iso(), stamp],
     )?;
     Ok(())
 }
@@ -77,7 +86,7 @@ pub fn for_document(db: &Db, data_dir: &Path, doctor_id: Option<&str>, own: bool
         .then(|| std::fs::read(data_dir.join("assets").join("clinic_stamp.png")).ok())
         .flatten();
     let doctor_id = doctor_id.map(str::trim).filter(|x| !x.is_empty());
-    let (mut code, mut sig) = doctor_id.and_then(|d| get(db, d).ok()).unwrap_or_default();
+    let (mut code, mut sig, own_stamp) = doctor_id.and_then(|d| get(db, d).ok()).unwrap_or_default();
     if code.is_empty() {
         code = doctor_id
             .and_then(|d| db.doctors_get(d).ok().flatten())
@@ -94,7 +103,7 @@ pub fn for_document(db: &Db, data_dir: &Path, doctor_id: Option<&str>, own: bool
     if !allowed {
         sig = None;
     }
-    ((!code.is_empty()).then_some(code), compose(stamp.as_deref(), sig.as_deref()))
+    ((!code.is_empty()).then_some(code), compose(own_stamp.or(stamp).as_deref(), sig.as_deref()))
 }
 
 /// Vula majtas dhe nënshkrimi djathtas, pak mbi njëra-tjetrën. Shumëzimi e bën të bardhën të tejdukshme.
@@ -146,7 +155,7 @@ pub(crate) mod print_marks_tests {
         // Pa kod të veçantë del kodi i mjekut.
         assert_eq!(for_document(&db, &dir, Some("d1"), true).0.as_deref(), Some("DR01"));
         let sig = png(300, 100, [0, 0, 120, 255]);
-        set(&db, "d1", Some(" 1234 "), Some(&sig)).unwrap();
+        set(&db, "d1", Some(" 1234 "), Some(&sig), None).unwrap();
         assert_eq!(for_document(&db, &dir, Some("d1"), true).0.as_deref(), Some("1234"));
         assert!(for_document(&db, &dir, Some("d1"), true).1.is_some());
         assert!(for_document(&db, &dir, Some("d1"), false).1.is_none());
@@ -156,12 +165,22 @@ pub(crate) mod print_marks_tests {
         assert!(for_document(&db, &dir, Some("d1"), true).1.is_none());
         db.setting_set(KEY_SIGNATURE, "").unwrap();
         // Ndryshimi i kodit nuk e heq nënshkrimin.
-        set(&db, "d1", Some(""), None).unwrap();
+        set(&db, "d1", Some(""), None, None).unwrap();
         assert!(get(&db, "d1").unwrap().1.is_some());
-        set(&db, "d1", None, Some(&[])).unwrap();
+        // Vula e mjekut del pa vulë klinike dhe nuk e prek nënshkrimin.
+        let blue = png(400, 400, [0, 0, 255, 255]);
+        set(&db, "d1", None, None, Some(&blue)).unwrap();
+        assert!(get(&db, "d1").unwrap().1.is_some());
+        set(&db, "d1", None, Some(&[]), None).unwrap();
         assert!(get(&db, "d1").unwrap().1.is_none());
-        assert!(set(&db, "d1", None, Some(b"jo foto")).is_err());
-        assert!(set(&db, "mungon", Some("1"), None).is_err());
+        let out = for_document(&db, &dir, Some("d1"), true).1.unwrap();
+        assert_eq!(image_crate::load_from_memory(&out).unwrap().to_rgb8().get_pixel(280, 260).0, [0, 0, 255]);
+        // E njëjta bazë hapet përsëri pa gabim.
+        ensure_table(&db.conn().unwrap()).unwrap();
+        set(&db, "d1", None, None, Some(&[])).unwrap();
+        assert!(for_document(&db, &dir, Some("d1"), true).1.is_none());
+        assert!(set(&db, "d1", None, Some(b"jo foto"), None).is_err());
+        assert!(set(&db, "mungon", Some("1"), None, None).is_err());
     }
 
     #[test]
