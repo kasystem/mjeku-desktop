@@ -1708,7 +1708,25 @@ fn save_pdf(doc: printpdf::PdfDocumentReference) -> anyhow::Result<Vec<u8>> {
     doc.save(&mut writer)
         .map_err(|e| anyhow!("save pdf: {e}"))?;
     let cursor = writer.into_inner().map_err(|e| anyhow!("flush: {e}"))?;
-    Ok(cursor.into_inner())
+    let mut bytes = cursor.into_inner();
+    drop_null_masks(&mut bytes);
+    Ok(bytes)
+}
+
+/// printpdf shkruan "/SMask null" te çdo figurë pa maskë; Windows.Data.Pdf (printimi) atëherë nuk e vizaton
+/// figurën fare (logo, vulë, nënshkrim). Zëvendësohet me hapësira: gjatësia dhe pozitat e PDF-së s'ndryshojnë.
+fn drop_null_masks(bytes: &mut [u8]) {
+    const KEY: &[u8] = b"/SMask null/BBox";
+    const MASK: usize = b"/SMask null".len();
+    let mut i = 0;
+    while i + KEY.len() <= bytes.len() {
+        if &bytes[i..i + KEY.len()] == KEY {
+            bytes[i..i + MASK].fill(b' ');
+            i += KEY.len();
+        } else {
+            i += 1;
+        }
+    }
 }
 
 // ─── Sample generation (tests only) ──────────────────────────────────────────
@@ -1933,6 +1951,15 @@ ung. Diclofenac 2x në ditë".into());
             }
             std::fs::write(format!("{dir}/raport-a5.pdf"), &long_pdf).unwrap();
         }
+        let mut with_marks = rc.clone();
+        let mut marks = Vec::new();
+        printpdf::image_crate::DynamicImage::new_rgb8(20, 10)
+            .write_to(&mut std::io::Cursor::new(&mut marks), printpdf::image_crate::ImageOutputFormat::Png)
+            .unwrap();
+        with_marks.marks_png = Some(marks);
+        let out = render_prescription_pdf(&with_marks).unwrap();
+        assert!(out.windows(6).any(|w| w == b"/Image"), "figura mungon");
+        assert!(!out.windows(11).any(|w| w == b"/SMask null"), "Windows nuk e printon figurën");
         // Portable across Windows accounts, macOS and CI: no hardcoded output path.
         assert!(pdf.starts_with(b"%PDF-"), "visit is not a PDF document");
         assert!(
