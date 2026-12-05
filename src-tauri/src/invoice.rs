@@ -70,6 +70,8 @@ pub struct VisitPdfData {
     pub marks_png: Option<Vec<u8>>,
     pub ekg: Option<String>,
     pub eho: Option<String>,
+    /// 0.6.32: fotot e EHO-s që mjeku i shënoi "Printo" (bajtet e skedarit, deri në 4).
+    pub eho_photos: Vec<Vec<u8>>,
     pub others: Option<String>,
     pub contact: ClinicContact,
     pub date: Option<String>,
@@ -1035,6 +1037,30 @@ fn flatten_png(bytes: &[u8]) -> Vec<u8> {
     }
 }
 
+/// Foto JPEG/PNG → imazh RGB për PDF, e zvogëluar në 1200 px që raporti të mbetet i lehtë.
+fn photo_image(bytes: &[u8]) -> Option<Image> {
+    let img = printpdf::image_crate::load_from_memory(bytes).ok()?;
+    let img = if img.width() > 1200 || img.height() > 1200 { img.thumbnail(1200, 1200) } else { img };
+    let rgb = printpdf::image_crate::DynamicImage::ImageRgb8(img.to_rgb8());
+    Some(Image::from_dynamic_image(&rgb))
+}
+
+/// Madhësia në mm që e mban proporcionin brenda kutisë max_w × max_h.
+fn fit_size(img: &Image, max_w: f32, max_h: f32) -> (f32, f32) {
+    let w = img.image.width.0 as f32;
+    let h = img.image.height.0 as f32;
+    if w <= 0.0 || h <= 0.0 {
+        return (0.0, 0.0);
+    }
+    let mut dw = max_w;
+    let mut dh = max_w * h / w;
+    if dh > max_h {
+        dh = max_h;
+        dw = max_h * w / h;
+    }
+    (dw, dh)
+}
+
 fn with_unit(v: &Option<String>, u: &Option<String>) -> String {
     match (opt(v), opt(u)) {
         ("", _) => String::new(),
@@ -1286,6 +1312,43 @@ pub fn render_visit_pdf(data: &VisitPdfData) -> anyhow::Result<Vec<u8>> {
         }
         hline(&layer, ML, CR, y + 1.6, 0.3, c_gray_light());
         y -= 4.0;
+    }
+
+    // ── Fotot e EHO-s (opsionale, vetëm ato me "Printo") ───────────────────
+    let photos: Vec<Image> = data.eho_photos.iter().filter_map(|b| photo_image(b)).collect();
+    if !photos.is_empty() {
+        turn(&mut layer, &mut y, 8.0);
+        ctxt_l(&layer, &font_b, lx, y, "Fotot e EHO-s", 10.0, rgb(c1));
+        y -= 4.0;
+        let gap = 4.0_f32;
+        let cell_w = (CW - gap) / 2.0;
+        let max_h = 62.0_f32;
+        let mut rest = photos.into_iter();
+        while let Some(first) = rest.next() {
+            let pair: Vec<Image> = std::iter::once(first).chain(rest.next()).collect();
+            let row_h = pair.iter().map(|img| fit_size(img, cell_w, max_h).1).fold(0.0_f32, f32::max);
+            turn(&mut layer, &mut y, row_h + 4.0);
+            for (i, img) in pair.into_iter().enumerate() {
+                let (dw, dh) = fit_size(&img, cell_w, max_h);
+                let x = ML + i as f32 * (cell_w + gap) + (cell_w - dw) / 2.0;
+                let w_px = img.image.width.0 as f32;
+                let h_px = img.image.height.0 as f32;
+                let dpi = 300.0_f32;
+                img.add_to_layer(
+                    layer.clone(),
+                    ImageTransform {
+                        translate_x: Some(Mm(x)),
+                        translate_y: Some(Mm(y - dh)),
+                        rotate: None,
+                        scale_x: Some(dw * dpi / (w_px * 25.4)),
+                        scale_y: Some(dh * dpi / (h_px * 25.4)),
+                        dpi: Some(dpi),
+                    },
+                );
+            }
+            y -= row_h + 4.0;
+        }
+        y -= 2.0;
     }
 
     // ── Procedurat (kur ka) ────────────────────────────────────────────────
@@ -1828,6 +1891,7 @@ mod tests {
             marks_png: std::env::var("MJEKU_PDF_MARKS").ok().and_then(|p| std::fs::read(p).ok()),
             ekg: Some("Ritem sinusal".to_string()),
             eho: None,
+            eho_photos: Vec::new(),
             others: None,
             contact: ClinicContact { phone: "+383 44 111 111".into(), address: "Rr. Test 1, Prizren".into(), business_no: "810000000".into(), email: "test@example.com".into() },
             date: Some("2026-06-27".to_string()),
@@ -1890,6 +1954,23 @@ mod tests {
         long.examinations = Some("Në prekje reagon pak në dhimbje. ".repeat(60));
         long.logo_png = None;
         let long_pdf = render_visit_pdf(&long).expect("render long visit");
+        // 0.6.32: fotot e EHO-s (JPEG dhe PNG) shtohen në raport dhe e zmadhojnë PDF-in.
+        let mut with_photos = data.clone();
+        let mut jpg = Cursor::new(Vec::new());
+        printpdf::image_crate::DynamicImage::new_rgb8(1600, 1200)
+            .write_to(&mut jpg, printpdf::image_crate::ImageOutputFormat::Jpeg(85))
+            .unwrap();
+        let mut png = Cursor::new(Vec::new());
+        printpdf::image_crate::DynamicImage::new_rgb8(300, 400)
+            .write_to(&mut png, printpdf::image_crate::ImageOutputFormat::Png)
+            .unwrap();
+        with_photos.eho = Some("Mëlçi e zmadhuar (16,8 cm).".into());
+        with_photos.eho_photos = vec![jpg.into_inner(), png.into_inner(), b"jo foto".to_vec()];
+        let photo_pdf = render_visit_pdf(&with_photos).expect("render visit with EHO photos");
+        assert!(photo_pdf.len() > pdf.len(), "fotot e EHO-s duhet të shtohen në PDF");
+        if let Ok(dir) = std::env::var("MJEKU_PDF_DIR") {
+            std::fs::write(format!("{dir}/raport-eho-foto.pdf"), &photo_pdf).unwrap();
+        }
         let rc = PrescriptionPdfData {
             clinic_name: "Klinika Test".into(), logo_png: None, format: "a5".into(), kind: "recete".into(), doc_title: None,
             number: Some("RC-2026-1-0001".into()), date: "2026-12-03".into(), doctor_name: Some("Artan Krasniqi".into()), doctor_title: None,

@@ -63,6 +63,23 @@ fn extract(report: &str) -> Vec<(&'static str, String)> {
     out
 }
 
+/// 0.6.32: id-të e fotove të EHO-s që mjeku i shënoi "Printo" (mjet_eho.photos[].print), deri në 4.
+pub fn eho_print_photo_ids(report: Option<&str>) -> Vec<String> {
+    let Some(v) = report.and_then(|r| serde_json::from_str::<serde_json::Value>(r).ok()) else { return Vec::new() };
+    let Some(eho) = v.get("mjet_eho").and_then(|x| x.as_str()).and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok()) else { return Vec::new() };
+    eho.get("photos")
+        .and_then(|p| p.as_array())
+        .map(|list| {
+            list.iter()
+                .filter(|p| p.get("print").and_then(|b| b.as_bool()).unwrap_or(false))
+                .filter_map(|p| p.get("id").and_then(|i| i.as_str()).map(|s| s.trim().to_string()))
+                .filter(|s| !s.is_empty())
+                .take(4)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// EKG, EHO dhe "Tjera" të një vizite, për raportin e printuar.
 pub fn visit_notes(report: Option<&str>) -> (Option<String>, Option<String>, Option<String>) {
     let report = report.unwrap_or("");
@@ -173,6 +190,15 @@ pub fn protocol_number(db: &Db, entity_type: &str, entity_id: &str) -> Option<St
 #[cfg(test)]
 mod clinical_share_tests {
     use super::*;
+
+    #[test]
+    fn eho_print_photo_ids_only_marked_ones() {
+        let report = r#"{"ekografia":"x","mjet_eho":"{\"photos\":[{\"id\":\"a\",\"print\":true},{\"id\":\"b\",\"print\":false},{\"id\":\"c\"},{\"id\":\"d\",\"print\":true}]}"}"#;
+        assert_eq!(eho_print_photo_ids(Some(report)), vec!["a".to_string(), "d".to_string()]);
+        assert!(eho_print_photo_ids(Some("tekst i lirë")).is_empty());
+        assert!(eho_print_photo_ids(None).is_empty());
+        assert!(eho_print_photo_ids(Some(r#"{"ekografia":"pa foto"}"#)).is_empty());
+    }
 
     fn db() -> Db {
         let db = Db::new_in_memory().unwrap();

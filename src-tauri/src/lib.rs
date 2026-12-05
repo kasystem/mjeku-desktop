@@ -4705,6 +4705,13 @@ async fn visit_export_pdf(
         let own = crate::print_marks::is_own(&db, &session, visit.doctor_id.as_deref());
         let (doctor_code, marks_png) = crate::print_marks::for_document(&db, &data_dir, visit.doctor_id.as_deref(), own);
         let (ekg, eho, others) = crate::clinical_share::visit_notes(visit.specialty_report.as_deref());
+        // Fotot e EHO-s janë opsionale: printohen vetëm ato me "Printo" që ekzistojnë në këtë pajisje.
+        let eho_photos: Vec<Vec<u8>> = crate::clinical_share::eho_print_photo_ids(visit.specialty_report.as_deref())
+            .into_iter()
+            .filter_map(|id| db.client_photo_get(&id).ok().flatten())
+            .filter(|p| p.deleted == 0 && p.client_id == visit.client_id)
+            .filter_map(|p| std::fs::read(&p.file_path).ok())
+            .collect();
 
         let lines: Vec<crate::invoice::InvoiceLine> = db
             .visit_items_list(Some(crate::models::VisitItemsListFilters {
@@ -4747,6 +4754,7 @@ async fn visit_export_pdf(
             marks_png,
             ekg,
             eho,
+            eho_photos,
             others,
             contact: clinic_contact(&db),
             date: visit.date.clone(),
