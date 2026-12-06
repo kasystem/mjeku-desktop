@@ -20,8 +20,11 @@ use crate::models::{
 };
 use crate::util::{is_network_error, now_iso, parse_rfc3339_to_utc};
 
+#[allow(dead_code)]
 const KEY_SUPABASE_URL: &str = "supabase_url";
+#[allow(dead_code)]
 const KEY_SUPABASE_ANON_KEY: &str = "supabase_anon_key";
+#[allow(dead_code)]
 const KEY_SUPABASE_API_KEY: &str = "supabase_api_key";
 /// 0.6.5: set once the full resync with the PROGRAMERI POS project completed.
 const KEY_FULL_RESYNC: &str = "pos_cloud_full_resync_v1_at";
@@ -53,6 +56,9 @@ fn with_supabase_auth(req: reqwest::RequestBuilder, api_key: &str) -> reqwest::R
         req
     }
 }
+
+/// Shown in the UI when PROGRAMERI POS has not linked this clinic to its cloud (0.6.32).
+pub const NOT_LINKED: &str = "not_linked";
 
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct SyncPublicStatus {
@@ -151,6 +157,16 @@ impl SyncEngine {
             self.report_to_host("offline", "", "pos").await;
             return Ok(());
         }
+        // 0.6.32 (2026-12-06): the old Mjeku project is never used again. A clinic that PROGRAMERI POS has not
+        // linked keeps working on this PC only (the queue waits) and shows a clear warning; once POS provisions
+        // it, the full resync below sends everything to the POS project.
+        if pos.is_none() {
+            let reason = crate::pos_cloud::last_provision_error(&self.db);
+            append_sync_error(self.db.as_ref(), "sync_not_linked", &format!("not_linked: {reason}"));
+            self.set_status("pending", Some(NOT_LINKED.to_string())).await;
+            self.report_to_host("not_linked", &reason, "none").await;
+            return Ok(());
+        }
         if let Ok(mut g) = self.pos_bearer.write() {
             *g = pos.as_ref().map(|p| p.bearer.clone());
         }
@@ -170,12 +186,7 @@ impl SyncEngine {
 
         let (supabase_url, api_key) = match &pos {
             Some(p) => (Some(p.base.clone()), Some(p.anon_key.clone())),
-            None => (
-                self.db.setting_get(KEY_SUPABASE_URL)?,
-                self.db
-                    .setting_get(KEY_SUPABASE_API_KEY)?
-                    .or_else(|| self.db.setting_get(KEY_SUPABASE_ANON_KEY).ok().flatten()),
-            ),
+            None => (None, None),
         };
         let clinic_id = self.db.setting_get("clinic_id")?.unwrap_or_default();
 
@@ -229,14 +240,6 @@ impl SyncEngine {
             self.set_status("error", Some(e.to_string())).await;
             self.report_to_host("error", &e.to_string(), if pos.is_some() { "pos" } else { "legacy" }).await;
             return Err(e);
-        }
-
-        // Sync clinic-level settings (bank account) — non-fatal. clinic_registry is server-only in
-        // the POS project (AdminPanel), so this runs only against the old project.
-        if pos.is_none() {
-            let _ = self
-                .sync_clinic_settings(&supabase_url, &api_key, &clinic_id)
-                .await;
         }
 
         // Mark successful sync time.
@@ -874,6 +877,7 @@ impl SyncEngine {
         Ok(())
     }
 
+    #[allow(dead_code)]
     async fn sync_clinic_settings(&self, supabase_url: &str, api_key: &str, clinic_id: &str) {
         let local_bank = self
             .db
